@@ -6,6 +6,7 @@ MC 启动器后端
 - 构建启动命令并启动游戏（离线登录）
 """
 import io
+import base64
 import os
 import re
 import sys
@@ -26,8 +27,22 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from mc_i18n import tr, load_saved_lang, get_lang
 
 import requests
+from requests.adapters import HTTPAdapter
 import error_analyzer
 from flask import Flask, jsonify, request, send_file
+
+# ---- 全局下载连接池 ----
+# 之前所有下载都是裸 requests.get，每个文件都要重新 DNS+TCP+TLS 握手。
+# 一个整合包有 7000+ 个资源小文件，光握手就占掉大半时间——这是"下载慢"的主因。
+# 复用 Session + 大连接池后，同一批下载里的连接能反复用，握手只做一次。
+# urllib3 的 PoolManager 线程安全，这些下载请求不依赖 cookie/header 状态，可多线程共享。
+_DL_SESSION = requests.Session()
+try:
+    _adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=0)
+    _DL_SESSION.mount("http://", _adapter)
+    _DL_SESSION.mount("https://", _adapter)
+except Exception:
+    pass  # 某些精简环境（如 Chaquopy）没有 adapters，退回默认 Session 仍可用
 
 # 打包成 exe 后：数据(.minecraft)放在 exe 同目录，静态资源在 _MEIPASS
 # Android（Chaquopy）：通过环境变量 MC_LAUNCHER_HOME 注入数据目录
@@ -52,13 +67,14 @@ LAUNCHER_DIR = os.path.join(MC_DIR, "launcher")
 LOGS_DIR = os.path.join(LAUNCHER_DIR, "logs")
 CONFIG_FILE = os.path.join(LAUNCHER_DIR, "config.json")
 ACCOUNTS_FILE = os.path.join(LAUNCHER_DIR, "accounts.json")
+SKINS_DIR = os.path.join(LAUNCHER_DIR, "skins")
 AUTHLIB_JAR = os.path.join(LAUNCHER_DIR, "authlib-injector.jar")
 LOADER_CACHE = os.path.join(LAUNCHER_DIR, "loader_cache")
 
 # ---------- 启动器配置 / 版本隔离 ----------
 def load_config():
     """启动器配置（版本隔离等）。默认开启版本隔离，对齐 PCL2。"""
-    cfg = {"isolate": True, "skip_onboarding": True}
+    cfg = {"isolate": True, "skip_onboarding": True, "mirror": "bmclapi"}
     try:
         if os.path.isfile(CONFIG_FILE):
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -381,6 +397,8 @@ _state = {
     "percent": 0,
     "log": [],
     "installed": [],
+    "game_crash": None,       # 游戏进程异常退出时写入最近一条崩溃分析材料，前端自动弹窗
+    "launch": None,           # 启动进度球：{id, vid, active, step, percent, cancel}，前端在左下角球显示
 }
 _log_queue = queue.Queue(maxsize=1000)
 
@@ -485,6 +503,34 @@ def set_progress(**kw):
         _state.update({k: v for k, v in kw.items() if k in _state})
         if t is not None:
             t.update({k: v for k, v in kw.items() if k in t})
+
+
+def set_launch(step=None, percent=None, active=True, **kw):
+    """写启动进度球状态。不传的字段保留原值；active=False 表示这次启动已结束。
+    new=True 开一轮新启动（重置 id / cancel），避免上一轮的取消位带过来。"""
+    with _state_lock:
+        cur = _state.get("launch") or {}
+        nxt = dict(cur)
+        if kw.get("new"):
+            nxt = {"id": time.time(), "vid": kw.get("vid", ""),
+                   "step": "", "percent": 0, "cancel": False, "active": True, "done": False}
+        if step is not None:
+            nxt["step"] = step
+        if percent is not None:
+            nxt["percent"] = max(0, min(100, int(percent)))
+        nxt["active"] = bool(active)
+        if "cancel" in kw:
+            nxt["cancel"] = bool(kw["cancel"])
+        if "done" in kw:
+            nxt["done"] = bool(kw["done"])
+        _state["launch"] = nxt
+
+
+def launch_cancelled():
+    """启动是否被用户取消（进度球点击 / ESC 都会置位）"""
+    with _state_lock:
+        cur = _state.get("launch") or {}
+        return bool(cur.get("cancel"))
 
 
 class Cancelled(Exception):
@@ -779,7 +825,8 @@ def version_meta(vid):
     except Exception:
         pass
     kind, lver = _detect_loader(j, vid)
-    base = j.get("inheritsFrom") or j.get("_aerobase") or ""
+    inherit = j.get("inheritsFrom") or ""   # 真正的依赖只有薄壳才有；_aerobase 只是本体备注
+    base = inherit or j.get("_aerobase") or ""
     # 整合包/实例自身 json 只有 inheritsFrom，加载器信息继承自父版本
     cur, seen = base, {vid}
     while kind == "原版" and cur and cur not in seen:
@@ -808,7 +855,7 @@ def version_meta(vid):
         "isolated": bool(isolated),
         "launchers": lmeta.get("launchers") or [],
         "game_dir": lmeta.get("game_dir") or "",
-        "base": base or (vid if kind == "原版" else ""),
+        "base": inherit,
         "vanilla": _vanilla_of(vid) or "",
         "loader": kind,
         "loader_version": lver,
@@ -842,7 +889,7 @@ def http_get(url, mirror="official", timeout=30, retries=3):
     last = None
     for i in range(retries):
         try:
-            r = requests.get(mirror_url(url, mirror), timeout=timeout, stream=True)
+            r = _DL_SESSION.get(mirror_url(url, mirror), timeout=timeout, stream=True)
             r.raise_for_status()
             return r
         except Exception as e:
@@ -851,8 +898,99 @@ def http_get(url, mirror="official", timeout=30, retries=3):
     raise RuntimeError(f"{tr('下载失败 ')}{url}: {last}")
 
 
+MT_MIN_SIZE = 4 * 1024 * 1024   # 超过 4MB 的文件走分段下载
+MT_WORKERS = 8                  # 单文件最多同时 8 个连接
+
+
+def _mt_cleanup(tmp, nseg):
+    for i in range(nseg + 1):
+        try:
+            p = "%s.%d" % (tmp, i)
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _download_file_mt(url, dest, mirror, size, sha1):
+    """单文件 Range 分段下载。成功返回 True；不支持 Range 或中途失败返回 False，
+    由调用方回退单线程重下（无损，只是慢）。
+    BMCLAPI 是公益镜像有 429 限流，并发段数压低；Mojang 官方源没限流，放开。"""
+    tmp = dest + ".mt"
+    max_seg = 3 if mirror == "bmclapi" else MT_WORKERS
+    nseg = int(max(2, min(max_seg, size // (2 * 1024 * 1024))))
+    seg = (size + nseg - 1) // nseg
+    try:
+        # 先探测服务器是否支持 Range
+        probe = _DL_SESSION.get(mirror_url(url, mirror),
+                                headers={"Range": "bytes=0-0"}, timeout=30, stream=True)
+        ok206 = probe.status_code == 206
+        probe.close()
+        if not ok206:
+            return False
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+
+        def grab(i):
+            a = i * seg
+            b = min((i + 1) * seg, size) - 1
+            part = "%s.%d" % (tmp, i)
+            for attempt in range(3):
+                r = _DL_SESSION.get(mirror_url(url, mirror),
+                                    headers={"Range": "bytes=%d-%d" % (a, b)},
+                                    timeout=60, stream=True)
+                if r.status_code == 429 and attempt < 2:
+                    r.close()
+                    time.sleep(2 + attempt * 3)   # 镜像限流，退避后重试
+                    continue
+                r.raise_for_status()
+                break
+            with open(part, "wb") as f:
+                for chunk in r.iter_content(256 * 1024):
+                    if is_cancelled():
+                        f.close()
+                        r.close()
+                        raise Cancelled()
+                    f.write(chunk)
+            r.close()
+            if os.path.getsize(part) != b - a + 1:
+                raise RuntimeError("分段长度不符")
+            return part
+
+        parts = []
+        with ThreadPoolExecutor(max_workers=nseg) as pool:
+            parts = list(pool.map(grab, range(nseg)))
+
+        # 按序合并并校验
+        h = hashlib.sha1()
+        with open(tmp, "wb") as out:
+            for p in parts:
+                with open(p, "rb") as f:
+                    while True:
+                        buf = f.read(256 * 1024)
+                        if not buf:
+                            break
+                        out.write(buf)
+                        h.update(buf)
+        if sha1 and h.hexdigest() != sha1:
+            raise RuntimeError("校验失败")
+        if os.path.exists(dest):
+            os.remove(dest)
+        os.replace(tmp, dest)
+        _mt_cleanup(tmp, nseg)   # 合并后删掉所有分段（0..nseg-1），别留下 .mt.1/.mt.2 垃圾
+        return True
+    except Cancelled:
+        _mt_cleanup(tmp, nseg)
+        raise
+    except Exception:
+        _mt_cleanup(tmp, nseg)
+        return False
+
+
 def download_file(url, dest, mirror="official", expected_size=None, sha1=None):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if expected_size and expected_size >= MT_MIN_SIZE \
+            and _download_file_mt(url, dest, mirror, expected_size, sha1):
+        return
     tmp = dest + ".tmp"
     r = http_get(url, mirror, timeout=60)
     h = hashlib.sha1()
@@ -887,8 +1025,28 @@ def fetch_json(url, mirror="official"):
 
 
 # ---------- 版本列表 ----------
+VERSION_LIST_TTL = 6 * 3600   # 清单缓存 6 小时：官方清单一天才更新几次，没必要每次都拉
+
+
 def get_version_list(mirror):
-    data = fetch_json(MIRRORS[mirror]["manifest"], mirror)
+    """版本清单，带本地缓存。缓存有效期内直接用；网络失败时回退过期缓存兜底。"""
+    cache = os.path.join(LAUNCHER_DIR, "version_manifest_%s.json" % mirror)
+
+    def _read_cache():
+        with open(cache, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    try:
+        if os.path.isfile(cache) and time.time() - os.path.getmtime(cache) < VERSION_LIST_TTL:
+            return _read_cache()
+    except Exception:
+        pass
+    try:
+        data = fetch_json(MIRRORS[mirror]["manifest"], mirror)
+    except Exception:
+        if os.path.isfile(cache):
+            return _read_cache()
+        raise
     out = []
     for v in data.get("versions", []):
         out.append({
@@ -897,6 +1055,11 @@ def get_version_list(mirror):
             "releaseTime": v.get("releaseTime", ""),
             "url": v["url"],
         })
+    try:
+        with open(cache, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False)
+    except Exception:
+        pass
     return out
 
 
@@ -1076,12 +1239,15 @@ def _url_fallbacks(url, mirror):
 
 
 def download_any(item, mirror):
-    """带多源回退的下载"""
+    """带多源回退的下载。URL 已经替换成镜像地址，mirror 参数必须按实际 URL 判断，
+    不能写死 official —— 否则 _download_file_mt 把 BMCLAPI 当官方源开 8 段，触发 429。"""
     url, dest, size, sha1 = item
     last = None
     for u in _url_fallbacks(url, mirror):
+        # 按真实 URL 判断源：回退链里的镜像地址要走镜像限流，官方地址走 official
+        real_mirror = "bmclapi" if "bmclapi2.bangbang93.com" in u else "official"
         try:
-            download_file(u, dest, "official", size, sha1)
+            download_file(u, dest, real_mirror, size, sha1)
             return
         except Cancelled:
             raise
@@ -1111,7 +1277,9 @@ def download_all(files, mirror):
             return ("fail", dest, e)
 
     done = 0
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    # 资源小文件多（一个整合包 7000+ 个），提高并发配合连接池能显著缩短总耗时。
+    # BMCLAPI 实测 32 并发仍全部 200 不触发 429，取 16 留足余量。
+    with ThreadPoolExecutor(max_workers=16) as pool:
         futures = [pool.submit(do_one, item) for item in files]
         for fut in as_completed(futures):
             status, dest, err = fut.result()
@@ -1639,8 +1807,9 @@ def find_suitable_java(need):
 
 
 def ensure_java(major):
-    """本机没有就自动下载对应大版本的 Java 运行时
-    （先 Mojang 官方运行时，不行换 BMCLAPI 镜像，都不行再用 Adoptium 打包兜底）"""
+    """本机没有就自动下载对应大版本的 Java。
+    优先 Adoptium 整包（单个 zip，国内镜像 + 8 段并发，快）；
+    Mojang 散文件运行时（403 个文件）降为兜底。两者都核对大版本。"""
     os.makedirs(RUNTIME_DIR, exist_ok=True)
     dest_root = os.path.join(RUNTIME_DIR, f"java-{major}")
     existing = _find_java_in(dest_root)
@@ -1650,18 +1819,27 @@ def ensure_java(major):
     def ok(p):
         return bool(p) and _java_matches(java_version(p), major)
 
-    java_exe = _ensure_java_mojang(major, dest_root)
-    # Mojang 的运行时只有 8/16/17/21 几档，要 25 时会给个 21 —— 装完必须核对，
-    # 不对就用 Adoptium 下真正那个大版本，否则启动时版本不匹配还是炸
-    if not ok(java_exe):
-        if java_exe:
-            log(f"{tr('Mojang 运行时给的是 Java ')}{java_version(java_exe)}"
-                f"{tr('，不是要的 ')}{major}{tr('，改用 Adoptium')}")
-        else:
-            log(f"{tr('Mojang / BMCLAPI 都不可用，改用 Adoptium 兜底')}")
+    # 首选：Adoptium 整包（清华/华为/官方，一个文件分段下）
+    java_exe = None
+    try:
         java_exe = _ensure_java_adoptium(major)
-    if java_exe:
+    except Cancelled:
+        raise
+    except Exception as e:
+        log(f"{tr('Java 整包不可用，改用 Mojang 运行时: ')}{e}")
+    if ok(java_exe):
         all_javas(force=True)          # 新装好的立刻能被自动选择看到
+        log(f"Java {major}{tr(' 安装完成: ')}{java_exe}")
+        set_progress(message=f"Java {major}{tr(' 就绪')}")
+        return java_exe
+
+    # 兜底：Mojang 运行时（只有 8/16/17/21，要 25 会给 21，装完必须核对）
+    java_exe = _ensure_java_mojang(major, dest_root)
+    if not ok(java_exe) and java_exe:
+        log(f"{tr('Mojang 运行时给的是 Java ')}{java_version(java_exe)}"
+            f"{tr('，不是要的 ')}{major}")
+    if java_exe:
+        all_javas(force=True)
         log(f"Java {major}{tr(' 安装完成: ')}{java_exe}")
         set_progress(message=f"Java {major}{tr(' 就绪')}")
     return java_exe
@@ -1716,7 +1894,7 @@ def _ensure_java_mojang(major, dest_root):
     official 失败自动换 bmclapi 镜像（同一份清单，只换域名）。成功返回 java 路径。"""
     plat = _mojang_platform_key()
     last = None
-    for mirror in ("official", "bmclapi"):
+    for mirror in ("bmclapi", "official"):
         try:
             idx = fetch_json(MOJANG_RUNTIME_INDEX, mirror)
             plat_data = idx.get(plat) or {}
@@ -1756,7 +1934,8 @@ def _ensure_java_mojang(major, dest_root):
 
 
 def _ensure_java_adoptium(major):
-    """兜底：Adoptium 打包下载（清华镜像优先，Adoptium 官方 API 兜底）"""
+    """首选：Adoptium 整包下载（清华镜像优先，官方 API 兜底），单文件分段并发。
+    相比 Mojang 运行时拆成 403 个散文件逐个请求，整包一次拉完再解压，快得多。"""
     dest_root = os.path.join(RUNTIME_DIR, f"java-{major}")
     if SYSTEM_NAME == "windows":
         sysname, arch, ext = "windows", "x64", "zip"
@@ -1774,7 +1953,7 @@ def _ensure_java_adoptium(major):
     for it in it_types:
         idx = f"https://mirrors.tuna.tsinghua.edu.cn/Adoptium/{major}/{it}/{arch}/{sysname}/"
         try:
-            html = requests.get(idx, timeout=20).text
+            html = _DL_SESSION.get(idx, timeout=20).text
             zips = re.findall(r'href="([^"]+\.' + re.escape(ext) + r')"', html)
             if zips:
                 links.append("https://mirrors.tuna.tsinghua.edu.cn" + zips[-1])
@@ -1788,11 +1967,29 @@ def _ensure_java_adoptium(major):
     last_err = None
     for url in links:
         try:
-            log(f"{tr('下载 Java ')}{major}: {url}")
-            set_progress(message=f"{tr('正在下载 Java ')}{major}{tr(' 运行时…')}", percent=0)
-            with requests.get(url, stream=True, timeout=60, allow_redirects=True) as r:
+            log(f"{tr('下载 Java ')}{major}{tr(' 整包: ')}{url}")
+            set_progress(message=f"{tr('正在下载 Java ')}{major}{tr(' 运行时…')}", percent=0,
+                         downloaded=0, total=0)
+            # 先取文件大小：有 Content-Length 才能判断是否走分段，也能显示进度
+            total = 0
+            try:
+                h = _DL_SESSION.head(url, timeout=20, allow_redirects=True)
+                total = int(h.headers.get("content-length", 0) or 0)
+            except Exception:
+                pass
+            if total and total >= MT_MIN_SIZE:
+                # 整包走分段并发。清华镜像是普通源不是 BMCLAPI，用 official 放开 8 段。
+                set_progress(message=f"{tr('正在下载 Java ')}{major}{tr(' 运行时…')}",
+                             percent=0, downloaded=0, total=total)
+                if _download_file_mt(url, archive, "official", total, None):
+                    break   # 分段下载成功
+            # 分段不可用（不支持 Range 或失败）→ 单连接兜底
+            set_progress(message=f"{tr('正在下载 Java ')}{major}{tr(' 运行时…')}", percent=0,
+                         downloaded=0, total=total)
+            with _DL_SESSION.get(url, stream=True, timeout=60, allow_redirects=True) as r:
                 r.raise_for_status()
-                total = int(r.headers.get("content-length", 0) or 0)
+                if not total:
+                    total = int(r.headers.get("content-length", 0) or 0)
                 got = 0
                 with open(archive, "wb") as f:
                     for chunk in r.iter_content(256 * 1024):
@@ -1968,6 +2165,29 @@ def build_launch_command(vjson, vid, username, ram_mb, java_exe, account=None):
             log(f"{tr('已启用第三方登录：')}{account.get('server')}")
         except Exception as e:
             log(f"{tr('authlib-injector 加载失败，将以离线身份启动: ')}{e}")
+    elif account and account.get("type") == "offline" and account.get("skin"):
+        # 离线皮肤：本地 Yggdrasil 服务提供贴图，只有 1.9～26.3 注入
+        if offline_skin_supported(vid):
+            # 注入前先确认本地认证服务真的能连通。桌面版后端端口是动态的，
+            # 如果地址不对还硬注入，authlib-injector 取不到元数据会直接把游戏启动拦住。
+            # 探测失败就跳过注入，宁可用默认皮肤也不能让游戏起不来。
+            ygg_ok = False
+            try:
+                r = requests.get(YGG_ROOT, timeout=1.5)
+                ygg_ok = r.status_code == 200 and "skinDomains" in r.text
+            except Exception:
+                ygg_ok = False
+            if not ygg_ok:
+                log(f"{tr('本地皮肤服务未就绪，本次用默认皮肤启动：')}{YGG_ROOT}")
+            else:
+                try:
+                    jar = ensure_authlib_injector()
+                    cmd.append(f"-javaagent:{jar}={YGG_ROOT}")
+                    log(f"{tr('离线皮肤已启用：')}{account.get('name')}")
+                except Exception as e:
+                    log(f"{tr('离线皮肤注入失败，将以默认皮肤启动: ')}{e}")
+        else:
+            log(f"{tr('当前版本不支持离线皮肤，已跳过：')}{vid}")
     args = vjson.get("arguments", {})
     if args.get("jvm"):
         for a in args["jvm"]:
@@ -2010,6 +2230,146 @@ def _offline_uuid(name):
     b[6] = (b[6] & 0x0F) | 0x30
     b[8] = (b[8] & 0x3F) | 0x80
     return str(uuid.UUID(bytes=bytes(b)))
+
+
+# ---------- 离线皮肤：本地 Yggdrasil ----------
+# 离线账户在游戏里的皮肤走 authlib-injector + 本地认证服务，
+# 只有离线账户、且原版版本在 1.9～26.3 之间才注入，正版/第三方不碰。
+YGG_API = "/api/ygg"
+# 桌面版后端端口是从 8849 起动态选取的，启动时用 set_ygg_base 覆盖；
+# 8848 只是命令行版 server.py 直起时的默认值。
+YGG_ROOT = "http://127.0.0.1:8848" + YGG_API
+
+
+def set_ygg_base(base):
+    """让本地认证服务地址跟随后端实际监听地址"""
+    global YGG_ROOT
+    YGG_ROOT = str(base or "").rstrip("/") + YGG_API
+# 本地服务不签角色属性，公钥只用于满足 authlib-injector 的元数据格式
+YGG_PUBKEY = """-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxBk/EEk8wbWiIfsILLsc
+Xf0tAK3B9RSVgt/Za1POVTurP7pClPHBHkJvYiIB2kcSVyYdsaQVhrXP06xK74XS
+mEnu+pvJUkMuy6QipKV8B/A1sj0cOP9ccXX7g1aDMK1eCcwWM45d2kY5cUL8qrdO
++3OPP1S5WcGMVTGoWev2vl4tUFX5/Me31BaP7iTF87XctUAOPs7nG7g86QRcVcMK
+9rIXH5Q8mNClkLMs6E+gBvkKpo53kyQTBXM0rryaU46GUK/2v58wPZF1c2mfWvtC
+f/IrQe3jLEOPpYOors94k+wZcWfU17SPgvZ47T74eWaZRPJPE0acR2iIaZYkjkuT
+6QIDAQAB
+-----END PUBLIC KEY-----"""
+
+
+def _mc_version_tuple(v):
+    m = re.match(r"\s*(\d+)\.(\d+)(?:\.(\d+))?", str(v or ""))
+    if not m:
+        return (0, 0, 0)
+    return tuple(int(x or 0) for x in m.groups())
+
+
+def offline_skin_supported(vid):
+    """当前版本是否支持离线皮肤注入（按底层原版号判断）"""
+    mc = _vanilla_of(vid) or str(vid or "")
+    return (1, 9, 0) <= _mc_version_tuple(mc) <= (26, 3, 0)
+
+
+def _offline_skin_account(uid="", name=""):
+    want = str(uid or "").replace("-", "").lower()
+    for a in load_accounts().get("accounts", []):
+        if a.get("type") != "offline" or not a.get("skin"):
+            continue
+        if name and (a.get("name") or "") != name:
+            continue
+        if want:
+            au = str(a.get("uuid") or _offline_uuid(a.get("name", ""))).replace("-", "").lower()
+            if au != want:
+                continue
+        return a
+    return None
+
+
+def _ygg_profile_payload(acc):
+    skin = acc.get("skin") or {}
+    sid = str(skin.get("id") or "")
+    uid = str(acc.get("uuid") or _offline_uuid(acc.get("name", ""))).replace("-", "")
+    name = acc.get("name") or ""
+    props = []
+    if re.fullmatch(r"[a-f0-9]{16}", sid) and os.path.isfile(os.path.join(SKINS_DIR, sid + ".png")):
+        tex = {"SKIN": {"url": f"{YGG_ROOT}/textures/{sid}.png"}}
+        if str(skin.get("variant") or "").upper() == "SLIM":
+            tex["SKIN"]["metadata"] = {"model": "slim"}
+        # 披风：单独存成 cape_<id>.png，一并交给客户端
+        cape = str(skin.get("cape") or "")
+        if cape and re.fullmatch(r"[a-zA-Z0-9_]+", cape) and \
+                os.path.isfile(os.path.join(SKINS_DIR, "cape_" + cape + ".png")):
+            tex["CAPE"] = {"url": f"{YGG_ROOT}/textures/cape_{cape}.png"}
+        value = {
+            "timestamp": int(time.time() * 1000),
+            "profileId": uid,
+            "profileName": name,
+            "textures": tex,
+        }
+        raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
+        props = [{"name": "textures", "value": base64.b64encode(raw).decode("ascii")}]
+    return {"id": uid, "name": name, "properties": props}
+
+
+@app.route(YGG_API)
+@app.route(YGG_API + "/")
+def ygg_root():
+    return jsonify({
+        "skinDomains": ["127.0.0.1", "localhost"],
+        "signaturePublickey": YGG_PUBKEY,
+        "meta": {"serverName": "AeroLauncher", "implementationName": "AeroLauncher",
+                 "implementationVersion": "1.0"},
+    })
+
+
+@app.route(YGG_API + "/api/profiles/minecraft", methods=["POST"])
+def ygg_profiles():
+    try:
+        names = request.get_json(force=True) or []
+    except Exception:
+        names = []
+    out = []
+    for n in names:
+        acc = _offline_skin_account(name=str(n))
+        if acc:
+            out.append({"id": str(acc.get("uuid") or _offline_uuid(str(n))).replace("-", ""),
+                        "name": str(n)})
+    return jsonify(out)
+
+
+@app.route(YGG_API + "/sessionserver/session/minecraft/hasJoined")
+def ygg_has_joined():
+    acc = _offline_skin_account(name=request.args.get("username", ""))
+    if not acc:
+        return "", 204
+    return jsonify(_ygg_profile_payload(acc))
+
+
+@app.route(YGG_API + "/sessionserver/session/minecraft/join", methods=["POST"])
+def ygg_join():
+    return "", 204
+
+
+@app.route(YGG_API + "/sessionserver/session/minecraft/profile/<uid>")
+def ygg_profile(uid):
+    acc = _offline_skin_account(uid=uid)
+    if not acc:
+        return jsonify({"id": str(uid).replace("-", ""), "name": "", "properties": []})
+    return jsonify(_ygg_profile_payload(acc))
+
+
+@app.route(YGG_API + "/textures/<sid>.png")
+def ygg_texture(sid):
+    sid = str(sid)
+    # 皮肤用 16 位 hex，披风用 cape_<id>
+    is_skin = bool(re.fullmatch(r"[a-f0-9]{16}", sid))
+    is_cape = bool(re.fullmatch(r"cape_[a-zA-Z0-9_]+", sid))
+    if not (is_skin or is_cape):
+        return "", 404
+    path = os.path.join(SKINS_DIR, sid + ".png")
+    if not os.path.isfile(path):
+        return "", 404
+    return send_file(path, mimetype="image/png", max_age=86400)
 
 
 # ---------- 安装流程 ----------
@@ -2251,6 +2611,26 @@ def normalize_loader_versions():
         if os.path.isfile(os.path.join(VERSIONS_DIR, vid, vid + ".jar")):
             continue                      # 自带 jar 的完整副本（PCL2 装的），不动它
         kind, lver = _detect_loader(j, vid)
+        # 以前装的整合包是薄壳：原地展开成自包含本体，保留实例名和存档目录，
+        # 不能按加载器改名（改名会让用户以为自己的整合包凭空消失）。
+        gdir = game_dir_for(vid)
+        has_pack_files = (os.path.isdir(os.path.join(gdir, "mods")) or
+                          os.path.isdir(os.path.join(gdir, "config")))
+        if j.get("_modpack") or (has_pack_files and _loader_of(vid)[0] != "原版"):
+            own = cur_task() is None
+            if own and new_task(f"{tr('整理整合包 ')}{vid}", key=f"tidy:{vid}") is None:
+                continue
+            try:
+                set_progress(message=tr("正在整理版本目录…"), percent=0)
+                realize_version(vid, vid)
+                done.append(vid)
+                if own:
+                    end_task("done", f"{vid}{tr(' 已整理为独立游戏本体！')}")
+            except Exception as e:
+                log(f"{tr('整理整合包 ')}{vid}{tr(' 失败: ')}{e}")
+                if own:
+                    end_task("error", f"{tr('整理 ')}{vid}{tr(' 失败: ')}{e}")
+            continue
         if kind.lower() not in LOADER_TAG or not lver:
             continue
         mc = _vanilla_of(vid)
@@ -2320,12 +2700,14 @@ def install_thread(version_id, version_url, mirror):
 
 
 def launch_thread(vid, username, ram_mb, java_override, account=None):
+    started_ok = False
     try:
         if os.environ.get("MC_LAUNCHER_MOBILE"):
             raise RuntimeError(
                 tr("手机版暂不支持在此设备上启动游戏（Java 运行时适配中）。"
                    "本应用目前可用于浏览/下载游戏文件与管理账户，请使用电脑版启动游戏。"))
         set_progress(message=f"{tr('正在启动 ')}{vid}…")
+        set_launch(tr("准备启动…"), 2)
         if account and account.get("type") == "msa":
             log(f"{tr('使用正版账户 ')}{account.get('name')}")
             if not msa_refresh_account(account):
@@ -2352,9 +2734,15 @@ def launch_thread(vid, username, ram_mb, java_override, account=None):
                     pass
             username = account.get("name") or username
         log(f"{tr('启动 ')}{vid}{tr(' 玩家=')}{username}{tr(' 内存=')}{ram_mb}MB")
+        if launch_cancelled():
+            raise Cancelled()
+        set_launch(tr("读取版本配置…"), 8)
         seed_options(vid)
         vjson = load_version_json(vid)
-        ensure_version_files(vid, vjson, load_config().get("mirror", "official"))
+        set_launch(tr("检查游戏文件…"), 15)
+        ensure_version_files(vid, vjson, load_config().get("mirror", "bmclapi"))
+        if launch_cancelled():
+            raise Cancelled()
 
         need_major = required_java_major(vjson)
         log(f"{tr('Java 需求: ')}{vid}{tr(' 需要 Java ')}{need_major}")
@@ -2372,6 +2760,7 @@ def launch_thread(vid, username, ram_mb, java_override, account=None):
                     f"{vid}{tr(' 需要 Java ')}{need_major}{tr('，当前手动指定的 Java 版本为 ')}"
                     f"{have or '?'}{tr('。请更换路径或清空设置里的 Java 路径让其自动下载。')}")
         else:
+            set_launch(tr("检查 Java 环境…"), 30)
             java_exe = find_suitable_java(need_major)
             if java_exe:
                 info = java_info(java_exe)
@@ -2379,6 +2768,7 @@ def launch_thread(vid, username, ram_mb, java_override, account=None):
                     f"（{info.get('vendor') or 'Java'}）: {java_exe}")
             else:
                 log(f"{tr('本机没有合适的 Java ')}{need_major}{tr('，开始自动下载…')}")
+                set_launch(f"{tr('下载 Java ')}{need_major}…", 35)
                 java_exe = ensure_java(need_major)
                 if not java_exe:
                     raise RuntimeError(
@@ -2386,6 +2776,10 @@ def launch_thread(vid, username, ram_mb, java_override, account=None):
                 if not _java_matches(java_version(java_exe), need_major):
                     log(f"{tr('警告：自动下载到的 Java ')}{java_version(java_exe)}"
                         f"{tr(' 不满足需求 ')}{need_major}{tr('，可能启动失败')}")
+
+        if launch_cancelled():
+            raise Cancelled()
+        set_launch(tr("准备运行环境…"), 88)
 
         # natives 目录为空时自动补解压（防止安装时遗漏）
         base_id = vjson.get("inheritsFrom", vid)
@@ -2399,32 +2793,275 @@ def launch_thread(vid, username, ram_mb, java_override, account=None):
             extract_natives(natives_jars, os.path.join(VERSIONS_DIR, vid, NATIVES_DIRNAME))
 
         cmd = build_launch_command(vjson, vid, username, ram_mb, java_exe, account=account)
+        # 新一次启动：先清掉上一次的崩溃记录，免得前端重置去重标记后把旧崩溃当新的弹出来
+        with _state_lock:
+            _state["game_crash"] = None
         os.makedirs(LOGS_DIR, exist_ok=True)
         logfile = open(os.path.join(LOGS_DIR, f"game_{vid}.log"), "w", encoding="utf-8", errors="replace")
+        started_at = time.time()
         proc = subprocess.Popen(cmd, cwd=MC_DIR, stdout=logfile,
                                 stderr=subprocess.STDOUT, **_nowin())
         log(f"{tr('游戏进程已启动 PID=')}{proc.pid}{tr('，日志: launcher_logs/game_')}{vid}.log")
         set_progress(message=f"{tr('游戏已启动（PID ')}{proc.pid}{tr('），稍等片刻进入主界面')}")
         record_event("launch", f"{vid} pid={proc.pid}")
-        threading.Thread(target=_watch_game, args=(proc, vid), daemon=True).start()
+        started_ok = True
+        # 球不在这里结束：交给 _watch_game 等游戏窗口真正弹出后再收尾
+        threading.Thread(target=_watch_game, args=(proc, vid, started_at), daemon=True).start()
     except Exception as e:
         if isinstance(e, Cancelled):
             log(tr("启动已取消"))
             set_progress(message=tr("启动已取消"))
+            set_launch(tr("启动已取消"), active=False, done=True, cancel=True)
         else:
             log(f"{tr('启动失败: ')}{e}")
             set_progress(message=f"{tr('启动失败: ')}{e}")
+            set_launch(tr("启动失败"), active=False, done=True)
+    finally:
+        if not started_ok:
+            # 异常路径已在上面写过 done；兜底防止球卡住
+            cur = _state.get("launch") or {}
+            if cur.get("active"):
+                set_launch(active=False, done=True)
 
 
-def _watch_game(proc, vid):
-    """盯着游戏进程：正常退出记一笔；崩溃（非 0 退出码）把日志尾部存进会话，
-    下次启动弹窗分析「上次游戏为什么崩」。"""
+def find_latest_crash(since=None):
+    """找最近一条崩溃材料：优先 crash-reports 里最新的报告，退回游戏日志尾部。
+    客户端和服务端目录都找，只取 mtime 最大的一条（用户要的「只看最近这条」）。
+    since：只认这次启动之后新产生的报告，避免拿上一次崩溃的旧报告误弹。"""
+    best = None
+    for base in (MC_DIR, SERVER_DIR):
+        d = os.path.join(base, "crash-reports")
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            if not name.lower().endswith(".txt"):
+                continue
+            p = os.path.join(d, name)
+            try:
+                mt = os.path.getmtime(p)
+            except OSError:
+                continue
+            if since is not None and mt < since - 2:   # 容 2 秒：启动时立刻崩的报告 mtime 可能早一点点
+                continue
+            if best is None or mt > best[0]:
+                best = (mt, p)
+    if best:
+        try:
+            with open(best[1], "r", encoding="utf-8", errors="replace") as f:
+                return f.read()[-6000:]
+        except OSError:
+            pass
+    # 没找到崩溃报告，退回这次启动后的游戏日志；日志里没有崩溃迹象就当正常退出
+    try:
+        logs = sorted(glob.glob(os.path.join(LOGS_DIR, "game_*.log")),
+                      key=os.path.getmtime)
+        if logs and (since is None or os.path.getmtime(logs[-1]) >= since):
+            with open(logs[-1], "r", encoding="utf-8", errors="replace") as f:
+                tail = f.read()[-6000:]
+            if _has_crash_evidence(tail):
+                return tail
+    except OSError:
+        pass
+    return ""
+
+
+# 崩溃日志里的硬证据：没有这些字样，仅凭退出码非 0 不算崩溃。
+# 故意不收 "exception in thread"/"java.lang."——正常游戏里也可能有无害异常，太宽会误报。
+_CRASH_MARKERS = (
+    "minecraft crash report", "---- minecraft crash report ----",
+    "fatal error", "process exited with code", "outofmemoryerror",
+    "caused by:", "stacktrace", "堆栈", "崩溃",
+)
+
+
+def _has_crash_evidence(text):
+    """只有日志里出现明确的异常/崩溃字样才认定为崩溃，避免手动关游戏被误判。"""
+    low = (text or "").lower()
+    return any(m.lower() in low for m in _CRASH_MARKERS)
+
+
+def _process_tree(root_pid):
+    """root_pid 及其所有子孙 pid。启动器 Popen 到的常是 java 包装器（javapath/javaw stub），
+    真正的游戏窗口在它派生出来的子进程上，所以必须连子孙一起看。"""
+    pids = {root_pid}
+    if platform.system() != "Windows":
+        return pids
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if snap in (-1, None):
+            return pids
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        children = {}
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            children.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        kernel32.CloseHandle(snap)
+        queue = [root_pid]
+        while queue:
+            for c in children.get(queue.pop(), []):
+                if c not in pids:
+                    pids.add(c)
+                    queue.append(c)
+    except Exception:
+        pass
+    return pids
+
+
+def _terminate_process_tree(root_pid):
+    """终止 root_pid 及其所有子孙进程。
+    启动器 Popen 到的常是 java 包装器（javapath/javaw stub），真正的游戏是它派生的
+    子进程。取消启动时只杀包装器，子进程会照常把游戏开起来——所以必须整棵树一起杀。
+    顺序：先子孙后根，避免父进程先死后子进程被系统回收、漏杀。"""
+    pids = _process_tree(root_pid)
+    # 按父子深度倒序（孙 -> 子 -> 根），简单用集合差：根最后处理
+    others = [p for p in pids if p != root_pid]
+    targets = others + [root_pid]
+    if platform.system() == "Windows":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_TERMINATE = 0x0001
+            for pid in targets:
+                h = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+                if h:
+                    kernel32.TerminateProcess(h, 1)
+                    kernel32.CloseHandle(h)
+        except Exception:
+            pass
+    else:
+        import signal
+        for pid in targets:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+    return targets
+
+
+def _game_window_visible(pid):
+    """检测 pid（含子孙进程）是否已有可见且带标题的顶层窗口——这才是「游戏真的弹出来了」。
+    返回 True/False；查询失败返回 None，交给日志兜底。"""
+    if platform.system() != "Windows":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        pids = _process_tree(pid)
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32 = ctypes.windll.user32
+        result = [False]
+
+        def _cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value not in pids:
+                return True
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            result[0] = True
+            return False
+
+        user32.EnumWindows(EnumWindowsProc(_cb), 0)
+        return result[0]
+    except Exception:
+        return None
+
+
+def _log_says_ingame(vid, since=None):
+    """日志兜底：本次启动的游戏日志出现进入主界面的标志就算窗口已弹出。
+    无条件参与判定（窗口检测可能因包装器进程树漏掉而误判）。"""
+    try:
+        if since is not None:
+            # 本次启动写过的日志（mtime 容 2 秒），只看这些，避免旧日志误命中
+            logs = [p for p in glob.glob(os.path.join(LOGS_DIR, "game_*.log"))
+                    if os.path.getmtime(p) >= since - 2]
+        else:
+            logs = [os.path.join(LOGS_DIR, f"game_{vid}.log")]
+    except OSError:
+        return False
+    for p in logs:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                low = f.read()[-20000:].lower()
+        except OSError:
+            continue
+        if any(k in low for k in ("sound engine started",
+                                  "changed to game mode", "openal initialized")):
+            return True
+    return False
+
+
+def _watch_game(proc, vid, started_at=None):
+    """盯着游戏进程：
+    1) 先等游戏窗口真正弹出，再结束启动进度球（用户要求：进程起来不算，窗口出来才算）；
+    2) 再等进程退出，崩溃（非 0 退出码 + 有崩溃证据）才写 game_crash，前端自动弹分析窗。
+    手动关游戏 / 被外部结束 / 旧报告一律不弹。"""
+    # 等窗口阶段：球保持 active，百分比缓慢爬到 99 留最后一步给窗口；点取消则杀进程
+    cancelled = False
+    window_seen = False
+    wait_start = time.time()
+    wait_limit = wait_start + 180  # 最多等 3 分钟，避免异常时球一直转
+    while time.time() < wait_limit:
+        if proc.poll() is not None:
+            break  # 进程提前退出（启动失败/秒退），窗口不会再出现
+        if launch_cancelled():
+            cancelled = True
+            # Popen 到的常是 java 包装器，真正的游戏在子进程；只 terminate 根进程
+            # 会让游戏照常起来（用户点取消没反应的根因）。整棵树一起杀。
+            _terminate_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            break
+        # 窗口检测 + 日志检测任一命中即可。窗口检测可能因 Popen 到的是 java 包装器
+        # （真正的游戏窗口在子进程上）而漏掉，所以日志兜底无条件参与，不再看 vis is None。
+        if _game_window_visible(proc.pid) is True or _log_says_ingame(vid, started_at):
+            window_seen = True
+            break
+        # 96 → 99 缓慢爬升，表示仍在等窗口，不 premature 给 100
+        pct = 96 + min(3, int((time.time() - wait_start) // 20))
+        set_launch(tr("正在等待游戏窗口…"), pct)
+        time.sleep(0.4)
+
+    # 窗口出现 / 取消 / 进程早退 / 超时：收尾启动球（只动本轮 active 的球）
+    cur = _state.get("launch") or {}
+    if cur.get("active") and not cur.get("done"):
+        if cancelled:
+            set_launch(tr("启动已取消"), active=False, done=True, cancel=True)
+        elif window_seen:
+            set_launch(tr("游戏已启动"), 100, active=False, done=True)
+        else:
+            set_launch(active=False, done=True)
+
     try:
         code = proc.wait()
     except Exception:
         return
+    if cancelled:
+        return  # 用户主动取消，别把强杀当成崩溃弹分析窗
     record_event("game_exit", f"{vid} exit={code}")
-    if code != 0:
+    record_event("game_exit", f"{vid} exit={code}")
+    # -1（被信号结束）/ 手动关闭常见退出码，且日志无崩溃证据 → 不弹
+    tail = find_latest_crash(since=started_at) if code != 0 else ""
+    if tail:
         d = _session_file["data"]
         if d is not None:
             try:
@@ -2436,6 +3073,13 @@ def _watch_game(proc, vid):
                 log(f"{vid}{tr(' 异常退出（exit=')}{code}{tr('），崩溃日志已存入会话记录')}")
             except Exception:
                 pass
+        # 推给前端：带唯一标记（时间戳），前端据此去重，一次崩溃只弹一次
+        with _state_lock:
+            _state["game_crash"] = {
+                "id": time.time(), "vid": vid, "exit": code, "tail": tail,
+            }
+        if tail:
+            log(tr("已抓取最近一条崩溃报告，准备自动分析"))
 
 
 # ---------- 模组加载器 ----------
@@ -2943,7 +3587,7 @@ def api_quit():
 
 @app.route("/api/versions")
 def api_versions():
-    mirror = request.args.get("mirror", "official")
+    mirror = request.args.get("mirror", "bmclapi")
     try:
         return jsonify({"ok": True, "versions": get_version_list(mirror)})
     except Exception as e:
@@ -2988,7 +3632,7 @@ def api_state():
 @app.route("/api/install", methods=["POST"])
 def api_install():
     d = request.get_json(force=True)
-    vid, url, mirror = d.get("version"), d.get("url"), d.get("mirror", "official")
+    vid, url, mirror = d.get("version"), d.get("url"), d.get("mirror", "bmclapi")
     if not vid or not url:
         return jsonify({"ok": False, "error": tr("参数缺失")})
     if task_busy(f"ver:{vid}"):
@@ -3019,6 +3663,31 @@ def api_cancel():
     return jsonify({"ok": True})
 
 
+@app.route("/api/launch/cancel", methods=["POST"])
+def api_launch_cancel():
+    """点启动进度球 → 取消正在进行的启动。置 launch.cancel 和全局 cancel，
+    让下载/Java 分段下载里的 is_cancelled() 检查点立刻中断。"""
+    cur = _state.get("launch") or {}
+    if not cur.get("active"):
+        return jsonify({"ok": False, "error": tr("当前没有正在进行的启动")})
+    set_launch(tr("正在取消启动…"), cancel=True)
+    with _state_lock:
+        _state["cancel"] = True
+    log(tr("用户取消启动"))
+    return jsonify({"ok": True})
+
+
+@app.route("/api/game_crash/ack", methods=["POST"])
+def api_game_crash_ack():
+    """前端已弹过这个崩溃 → 清掉状态，避免同一条崩溃反复弹、或残留到下次启动。"""
+    d = request.get_json(silent=True) or {}
+    with _state_lock:
+        cur = _state.get("game_crash")
+        if cur and str(d.get("id", "")) == str(cur.get("id", "")):
+            _state["game_crash"] = None
+    return jsonify({"ok": True})
+
+
 @app.route("/api/launch", methods=["POST"])
 def api_launch():
     d = request.get_json(force=True)
@@ -3031,6 +3700,10 @@ def api_launch():
         return jsonify({"ok": False, "error": tr("请选择版本")})
     if active_tasks():
         return jsonify({"ok": False, "error": tr("下载进行中，请稍后再启动")})
+    # 开一轮新的启动进度（重置取消位 / 进度），并清掉上一次取消留下的全局 cancel 位
+    set_launch(tr("正在启动 ") + vid + "…", 0, new=True, vid=vid)
+    with _state_lock:
+        _state["cancel"] = False
     threading.Thread(target=launch_thread,
                      args=(vid, username, ram_mb, java_override, acc), daemon=True).start()
     # 记住这次启动，游戏版本页据此显示"上次启动"
@@ -3197,6 +3870,80 @@ def api_account_server_info():
         return jsonify({"ok": True, "server": server, "name": ygg_server_name(server)})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
+
+
+# ---------- 皮肤库 ----------
+def _skin_png_size(raw):
+    """从 PNG 头读宽高，避免为了校验再解码一次。"""
+    if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError(tr("不是有效的 PNG 皮肤文件"))
+    w = int.from_bytes(raw[16:20], "big")
+    h = int.from_bytes(raw[20:24], "big")
+    if (w, h) not in ((64, 64), (64, 32)):
+        raise RuntimeError(tr("皮肤必须是 64×64 或 64×32 的 PNG"))
+    return w, h
+
+
+@app.route("/api/skins/apply", methods=["POST"])
+def api_skin_apply():
+    """皮肤库只服务离线账户：存到本地，启动时由本地 Yggdrasil 服务交给游戏。"""
+    d = request.get_json(force=True)
+    acc_id = d.get("account_id")
+    variant = str(d.get("variant") or "CLASSIC").upper()
+    if variant not in ("CLASSIC", "SLIM"):
+        variant = "CLASSIC"
+    try:
+        raw = base64.b64decode(str(d.get("png") or ""))
+    except Exception:
+        return jsonify({"ok": False, "error": tr("皮肤数据损坏")})
+    try:
+        _skin_png_size(raw)
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+    store = load_accounts()
+    acc = next((a for a in store["accounts"] if a.get("id") == acc_id), None)
+    if not acc:
+        return jsonify({"ok": False, "error": tr("请先选择一个账户")})
+    if acc.get("type") != "offline":
+        return jsonify({"ok": False, "error": tr("皮肤库只支持离线账户，正版和第三方登录不需要换肤")})
+    vid = str(d.get("version") or "")
+    if vid and not offline_skin_supported(vid):
+        return jsonify({"ok": False, "error": tr("当前游戏版本不在 1.9～26.3 范围内，不支持离线皮肤")})
+
+    os.makedirs(SKINS_DIR, exist_ok=True)
+    skin_id = uuid.uuid4().hex[:16]
+    path = os.path.join(SKINS_DIR, skin_id + ".png")
+    with open(path, "wb") as f:
+        f.write(raw)
+    meta = {"id": skin_id, "key": str(d.get("skin_key") or ""),
+            "name": str(d.get("name") or "skin")[:40], "variant": variant,
+            "uuid": str(acc.get("uuid") or _offline_uuid(acc.get("name", ""))),
+            "player": acc.get("name") or ""}
+    # 披风：单独存一份 PNG，key 写到皮肤 meta 里供本地认证服务输出
+    cape_id = str(d.get("cape") or "")
+    if cape_id and re.fullmatch(r"[a-zA-Z0-9_]+", cape_id):
+        try:
+            cape_raw = base64.b64decode(str(d.get("cape_png") or ""))
+            if cape_raw[:8] == b"\x89PNG\r\n\x1a\n":
+                with open(os.path.join(SKINS_DIR, "cape_" + cape_id + ".png"), "wb") as f:
+                    f.write(cape_raw)
+                meta["cape"] = cape_id
+        except Exception:
+            pass
+    acc["skin"] = meta
+
+    for i, a in enumerate(store["accounts"]):
+        if a.get("id") == acc_id:
+            store["accounts"][i] = acc
+            break
+    save_accounts(store)
+    log(f"{tr('皮肤库：已给 ')}{acc.get('name')}{tr(' 应用皮肤 ')}{meta['name']}")
+    return jsonify({
+        "ok": True, "online": False,
+        "message": tr("已保存到本地，使用离线账户启动 1.9～26.3 版本时会自动生效"),
+        "skin": meta,
+    })
 
 
 def _java_payload(force=False, vid=""):
@@ -3505,7 +4252,7 @@ RES_PLATFORMS = {"bukkit", "folia", "paper", "purpur", "spigot", "datapack",
                  "mod", "modpack", "resourcepack", "shader"}
 
 
-# ---------- CurseForge（官方 API，Key 在设置里填，developer.curseforge.com 免费申请） ----------
+# ---------- CurseForge（官方 API，Key 在设置里填，console.curseforge.com 申请后人工审核） ----------
 CF_API = "https://api.curseforge.com/v1"
 CF_CLASS = {"mod": 6, "modpack": 4471, "resourcepack": 12,
             "shader": 6552, "datapack": 6945}
@@ -3526,7 +4273,7 @@ def _cf_headers():
     key = _cf_key()
     if not key:
         raise CFNoKey(tr("没有配置 CurseForge API Key，去「设置」里填一个"
-                         "（developer.curseforge.com 免费申请）"))
+                         "（console.curseforge.com 免费申请，需审核）"))
     return {"x-api-key": key, "Accept": "application/json", "User-Agent": "AeroLauncher"}
 
 
@@ -3536,6 +4283,14 @@ def cf_check_key(key):
     key = (key or "").strip()
     if not key:
         return False, tr("Key 是空的")
+    # 作者令牌是 UUID，只能上传自己的项目，打 Core API 必然 403，先拦下来省一次请求
+    if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", key):
+        return False, tr("这是作者令牌（UUID 格式），只能用来上传你自己的项目。"
+                         "启动器要的是 $2a$10$ 开头的 API Key，去 console.curseforge.com 申请")
+    if not key.startswith("$2a$"):
+        return False, tr("格式不对：CurseForge API Key 是 $2a$10$ 开头的一长串，"
+                         "在 console.curseforge.com 申请通过后邮件发给你")
     try:
         r = requests.get(f"{CF_API}/mods/search",
                          params={"gameId": 432, "classId": 6, "pageSize": 1},
@@ -3655,6 +4410,7 @@ def _cf_dep_meta(m):
         "updated": m.get("dateModified", ""),
         "color": 0,
         "source": "cf",
+        "rtype": "mod",
         "website": (m.get("links") or {}).get("websiteUrl") or "",
     }
 
@@ -3761,6 +4517,7 @@ def _mr_projects(ids):
             "updated": p.get("updated", ""),
             "color": p.get("color") or 0,
             "source": "modrinth",
+            "rtype": ptype,
             "website": f"https://modrinth.com/{ptype}/{p.get('slug', '')}",
         }
     return out
@@ -3900,7 +4657,7 @@ def modpack_install_thread(url, filename, name, local_path=None):
 
 
 def _create_modpack_instance(name, mc, base_vid, tmp_zip, overrides_dir="overrides"):
-    """建整合包实例（薄壳版本 + 版本隔离目录），解压 overrides，返回 (inst_id, 游戏目录)"""
+    """建整合包实例（自包含游戏本体 + 版本隔离目录），解压 overrides，返回 (inst_id, 游戏目录)"""
     # 3) 建整合包实例版本（版本隔离目录）
     inst_id = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "Modpack"
     n, cand = 2, inst_id
@@ -3911,9 +4668,18 @@ def _create_modpack_instance(name, mc, base_vid, tmp_zip, overrides_dir="overrid
     vid_dir = os.path.join(VERSIONS_DIR, inst_id)
     os.makedirs(vid_dir, exist_ok=True)
     inst_json = {"id": inst_id, "inheritsFrom": base_vid, "type": "release",
+                 "_modpack": True,
                  "releaseTime": time.strftime("%Y-%m-%dT%H:%M:%S+00:00")}
     with open(os.path.join(vid_dir, inst_id + ".json"), "w", encoding="utf-8") as f:
         json.dump(inst_json, f, ensure_ascii=False, indent=2)
+    # 整合包不是「挂在原版下面的副包」：装完立刻把继承链展开成自己的游戏本体。
+    # 合并父版本 json、复制客户端 jar 与 natives，去掉 inheritsFrom，
+    # 这样原版/加载器版本删掉后它照样能启动，版本列表里也是独立的一条。
+    try:
+        realize_version(inst_id, inst_id)
+    except Exception as e:
+        # 展开失败不阻断安装：薄壳仍能启动，下次启动会自动重试整理
+        log(f"{tr('整理整合包版本目录失败，保留原始继承结构: ')}{e}")
     write_launcher_meta(inst_id, mc=mc)
 
     # 4) 解压 overrides 到实例目录（版本隔离）
@@ -4939,6 +5705,8 @@ def api_mod_open_folder():
     try:
         if platform.system() == "Windows":
             os.startfile(mdir)  # noqa
+        elif platform.system() == "Darwin":
+            subprocess.Popen(["open", mdir])
         else:
             subprocess.Popen(["xdg-open", mdir])
         return jsonify({"ok": True, "dir": mdir})
@@ -5264,7 +6032,7 @@ def api_server_log():
 def api_server_versions():
     """可用的服务端版本（只给正式版）"""
     try:
-        vs = get_version_list(load_config().get("mirror", "official"))
+        vs = get_version_list(load_config().get("mirror", "bmclapi"))
         return jsonify({"ok": True,
                         "versions": [v["id"] for v in vs if v["type"] == "release"][:60]})
     except Exception as e:
@@ -5289,7 +6057,7 @@ def _srv_install_thread(vid):
     _srv["installing"] = True
     try:
         os.makedirs(SERVER_DIR, exist_ok=True)
-        mirror = load_config().get("mirror", "official")
+        mirror = load_config().get("mirror", "bmclapi")
         vs = get_version_list(mirror)
         meta = next((v for v in vs if v["id"] == vid), None)
         if not meta:

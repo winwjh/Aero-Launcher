@@ -4,6 +4,7 @@
 内嵌 server.py 后端，界面通过本地 HTTP API 通信。
 """
 import sys
+import base64
 import os
 import re
 import math
@@ -20,9 +21,11 @@ import requests
 
 import server as backend
 import error_analyzer
+import skin_render
+from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "3.4.57"
+APP_VERSION = "4.0.2"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式
@@ -68,6 +71,8 @@ def start_backend():
         backend.start_session(APP_VERSION)
     except Exception:
         _last_session = None
+    # 本地认证服务（离线皮肤）要指向桌面版实际监听端口，不能写死命令行版的 8848
+    backend.set_ygg_base(BASE)
     srv = make_server("127.0.0.1", PORT, backend.app, threaded=True)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
@@ -77,7 +82,7 @@ from PySide6.QtCore import (Qt, QThread, QObject, Signal, QTimer, QRect, QRectF,
                             QPoint, QPointF, QUrl, QProcess, QPropertyAnimation, QEasingCurve,
                             QParallelAnimationGroup, QEvent, QVariantAnimation, QAbstractAnimation)
 from PySide6.QtGui import (
-    QIcon, QPixmap, QPainter, QColor, QLinearGradient, QRadialGradient,
+    QIcon, QPixmap, QPainter, QColor, QImage, QLinearGradient, QRadialGradient,
     QPen, QPainterPath, QShortcut, QKeySequence, QDesktopServices, QCursor,
 )
 from PySide6.QtWidgets import (
@@ -97,8 +102,38 @@ SUB = "#7b858d"
 
 # ---------------- 可自定义外观（设置页可改，存 QSettings） ----------------
 DEFAULT_THEME = {"accent": "#1fa04a", "bg": "#fdfaf3", "opacity": 1.0,
-                 "bg_image": "", "wp": "off"}
+                 "bg_image": "", "wp": "off", "mode": "light"}
 THEME = dict(DEFAULT_THEME)
+
+# 浅色 / 暗黑两套基础色。暗黑不是简单反色：单独调过对比度，保证正文可读。
+PALETTE_LIGHT = {
+    "bg": "#fdfaf3", "text": "#22282d", "sub": "#7b858d", "muted": "#8a949c",
+    "btn_text": "#465056", "seg_text": "#5d676e", "log_text": "#3d4a44",
+    "card": "#ffffff", "card_line": "#e8e2d4", "field": "#f4f2ea",
+    "field_hover": "#efede4", "hover": "#f6f8f7", "on_accent": "#ffffff",
+    "glass": "rgba(255,255,255,0.78)", "glass_border": "rgba(255,255,255,0.9)",
+    "row": "rgba(255,255,255,0.62)", "row_hover": "rgba(255,255,255,0.94)",
+    "popup": "rgba(255,255,255,0.99)",
+}
+PALETTE_DARK = {
+    "bg": "#181c1f", "text": "#eef2f5", "sub": "#b6c0c8", "muted": "#9faab3",
+    "btn_text": "#d3dbe1", "seg_text": "#c2ccd4", "log_text": "#d3dbe1",
+    "card": "#242a2e", "card_line": "#333c42", "field": "#2b3237",
+    "field_hover": "#333b41", "hover": "#30383e", "on_accent": "#ffffff",
+    "glass": "rgba(38,44,49,0.86)", "glass_border": "rgba(90,102,110,0.45)",
+    "row": "rgba(44,51,56,0.72)", "row_hover": "rgba(58,66,72,0.92)",
+    "popup": "rgba(32,37,41,0.99)",
+}
+
+# 内联样式令牌双向映射：切主题时遍历所有控件替换，不销毁重建（避免打断后台任务/丢失状态）
+_TOKEN_LIGHT_TO_DARK = {
+    "#22282d": "#eef2f5", "#7b858d": "#b6c0c8", "#8a949c": "#9faab3",
+    "#465056": "#d3dbe1", "#5d676e": "#c2ccd4", "#3d4a44": "#d3dbe1",
+    "#ffffff": "#242a2e", "white": "#242a2e", "#f4f2ea": "#2b3237",
+    "#efede4": "#333b41", "#f6f8f7": "#30383e", "#fafbfb": "#2b3237",
+    "#e8e2d4": "#333c42", "255,255,255": "44,51,56",
+}
+_TOKEN_DARK_TO_LIGHT = {v: k for k, v in _TOKEN_LIGHT_TO_DARK.items()}
 
 
 def _mix(c1, c2, t):
@@ -109,25 +144,112 @@ def _mix(c1, c2, t):
                   int(a.blue() + (b.blue() - a.blue()) * t)).name()
 
 
+def system_is_dark():
+    """读系统配色：优先 Qt 原生接口，失败再查 Windows 注册表"""
+    try:
+        from PySide6.QtGui import QGuiApplication
+        hints = QGuiApplication.instance().styleHints()
+        cs = hints.colorScheme()
+        if cs == Qt.ColorScheme.Dark:
+            return True
+        if cs == Qt.ColorScheme.Light:
+            return False
+    except Exception:
+        pass
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                           r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        v, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+        winreg.CloseKey(k)
+        return int(v) == 0
+    except Exception:
+        return False
+
+
+def is_dark():
+    """当前是否应用暗黑配色"""
+    mode = str(THEME.get("mode") or "light")
+    if mode == "dark":
+        return True
+    if mode == "system":
+        return system_is_dark()
+    return False
+
+
 def theme_colors():
-    """由「主题色 + 背景色」派生出整套配色"""
+    """由「主题色 + 背景色 + 明暗模式」派生出整套配色"""
     ac = THEME.get("accent") or DEFAULT_THEME["accent"]
-    bg = THEME.get("bg") or DEFAULT_THEME["bg"]
+    dark = is_dark()
+    pal = PALETTE_DARK if dark else PALETTE_LIGHT
+    bg = pal["bg"] if dark else (THEME.get("bg") or DEFAULT_THEME["bg"])
+    # 暗色下主题色提亮一档，避免深绿在深底上发闷
+    if dark:
+        ac = _mix(ac, "#ffffff", 0.22)
+        soft_base, line_base = "#000000", "#000000"
+    else:
+        soft_base, line_base = "#ffffff", "#ffffff"
     return {
         "accent": ac,
-        "accent_hover": _mix(ac, "#ffffff", 0.16),
-        "accent_soft": _mix(ac, "#ffffff", 0.90),   # 选中行浅底
-        "accent_soft2": _mix(ac, "#ffffff", 0.84),  # 次级浅底
-        "accent_dark": _mix(ac, "#000000", 0.30),   # 浅底上的深字
-        "accent_line": _mix(ac, "#ffffff", 0.58),   # 浅底按钮的描边
+        "accent_hover": _mix(ac, soft_base, 0.16),
+        "accent_soft": _mix(ac, "#000000", 0.62) if dark else _mix(ac, "#ffffff", 0.90),
+        "accent_soft2": _mix(ac, "#000000", 0.52) if dark else _mix(ac, "#ffffff", 0.84),
+        "accent_dark": _mix(ac, "#ffffff", 0.30) if dark else _mix(ac, "#000000", 0.30),
+        "accent_line": _mix(ac, line_base, 0.42) if dark else _mix(ac, "#ffffff", 0.58),
         "bg": bg,
-        "bg_top": _mix(bg, "#ffffff", 0.55),
-        "bg_bottom": _mix(bg, "#000000", 0.035),
-        "rail": _mix(bg, "#ffffff", 0.35),
-        "line": _mix(bg, "#000000", 0.14),
-        "line_soft": _mix(bg, "#000000", 0.09),
-        "surface": _mix(bg, "#ffffff", 0.62),
+        "bg_top": _mix(bg, "#ffffff" if not dark else "#2a3136", 0.55),
+        "bg_bottom": _mix(bg, "#000000", 0.16 if dark else 0.035),
+        "rail": _mix(bg, "#2a3136" if dark else "#ffffff", 0.35),
+        "line": _mix(bg, "#ffffff" if dark else "#000000", 0.16 if dark else 0.14),
+        "line_soft": _mix(bg, "#ffffff" if dark else "#000000", 0.10 if dark else 0.09),
+        "surface": _mix(bg, "#333b41" if dark else "#ffffff", 0.55 if dark else 0.62),
+        "card": pal["card"], "card_line": pal["card_line"],
+        "field": pal["field"], "field_hover": pal["field_hover"],
+        "hover": pal["hover"], "text": pal["text"], "sub": pal["sub"],
+        "muted": pal["muted"], "btn_text": pal["btn_text"],
+        "seg_text": pal["seg_text"], "log_text": pal["log_text"],
+        "on_accent": pal["on_accent"], "glass": pal["glass"],
+        "glass_border": pal["glass_border"], "row": pal["row"],
+        "row_hover": pal["row_hover"], "popup": pal["popup"],
+        "dark": dark,
     }
+
+
+def refresh_widget_styles(root, dark=None):
+    """切换明暗时刷新控件内联样式里的硬编码浅色。
+
+    各页面有近百处 setStyleSheet 直接写了 #ffffff / #22282d 这类颜色，
+    Qt 不会自动跟着全局 QSS 变。这里统一把令牌替换一遍。
+    用动态属性保存原始样式，保证来回切换不会叠加。
+    """
+    from PySide6.QtWidgets import QWidget as _QWidget
+    if dark is None:
+        dark = is_dark()
+    mapping = _TOKEN_LIGHT_TO_DARK if dark else _TOKEN_DARK_TO_LIGHT
+    try:
+        # 不能包含 root：root 的样式表是整份 QSS，已被 setStyleSheet(build_qss())
+        # 统一生成。若在这里再按令牌替换写回，暗色那次的 QSS 会被当成
+        # “浅色原件”存起来，切回浅色时又写回深色，导致卡片一直黑着。
+        widgets = list(root.findChildren(_QWidget))
+    except Exception:
+        return
+    for w in widgets:
+        try:
+            key = "_aero_style_light"
+            orig = w.property(key)
+            if orig is None:
+                cur = w.styleSheet()
+                if not cur:
+                    continue
+                orig = str(cur)
+                w.setProperty(key, orig)
+            out = orig
+            for a, b in mapping.items():
+                out = out.replace(a, b)
+            if out != w.styleSheet():
+                w.setStyleSheet(out)
+        except Exception:
+            pass
 
 # 程序图标（打包后从 _MEIPASS 取，开发时取脚本同目录）
 if getattr(sys, "frozen", False):
@@ -188,6 +310,14 @@ def make_icon(name, size=22, color="#2b3238", width=1.9):
         path2.lineTo(s * 0.76, s * 0.84)
         path2.lineTo(s * 0.76, s * 0.43)
         p.drawPath(path2)
+    elif name == "play":
+        # 启动：向右的三角（描边不填充，跟其它线性图标一致）
+        path = QPainterPath()
+        path.moveTo(s * 0.30, s * 0.18)
+        path.lineTo(s * 0.82, s * 0.50)
+        path.lineTo(s * 0.30, s * 0.82)
+        path.closeSubpath()
+        p.drawPath(path)
     elif name == "download":
         p.drawLine(int(s * 0.5), int(s * 0.14), int(s * 0.5), int(s * 0.62))
         path = QPainterPath()
@@ -207,6 +337,13 @@ def make_icon(name, size=22, color="#2b3238", width=1.9):
         path.moveTo(s * 0.17, s * 0.86)
         path.cubicTo(s * 0.17, s * 0.60, s * 0.83, s * 0.60, s * 0.83, s * 0.86)
         p.drawPath(path)
+    elif name == "skin":
+        # 皮肤库：我的世界小人（方头 + 双肩 + 两只像素眼睛）
+        p.drawRect(QRectF(s * 0.29, s * 0.13, s * 0.42, s * 0.36))
+        p.drawRect(QRectF(s * 0.16, s * 0.58, s * 0.68, s * 0.29))
+        p.drawPoint(QPointF(s * 0.40, s * 0.28))
+        p.drawPoint(QPointF(s * 0.60, s * 0.28))
+        p.drawLine(int(s * 0.44), int(s * 0.40), int(s * 0.56), int(s * 0.40))
     elif name == "gear":
         p.save()
         p.translate(s / 2, s / 2)
@@ -319,6 +456,40 @@ def make_icon(name, size=22, color="#2b3238", width=1.9):
     return pm
 
 
+def themed_icon(name, size=22, role="seg_text", width=1.9):
+    """按当前明暗模式取图标颜色，避免深灰图标在深色底上看不见"""
+    c = theme_colors()
+    return QIcon(make_icon(name, size, c.get(role) or c["seg_text"], width))
+
+
+def set_themed_icon(widget, name, size=22, role="seg_text", width=1.9):
+    """记录图标的生成参数，切主题时由 refresh_icons 统一重画"""
+    try:
+        widget.setProperty("_aero_icon_spec", (name, size, role, width))
+        widget.setIcon(themed_icon(name, size, role, width))
+    except Exception:
+        pass
+
+
+def refresh_icons(root):
+    """明暗切换后重画所有登记过的图标（按钮、菜单项）"""
+    from PySide6.QtGui import QAction
+    from PySide6.QtWidgets import QWidget as _QWidget
+    targets = [root]
+    try:
+        targets += list(root.findChildren(_QWidget)) + list(root.findChildren(QAction))
+    except Exception:
+        pass
+    for w in targets:
+        try:
+            spec = w.property("_aero_icon_spec")
+            if spec:
+                name, size, role, width = spec
+                w.setIcon(themed_icon(name, size, role, width))
+        except Exception:
+            pass
+
+
 def diamond_pixmap(size=18, color="#1fa04a"):
     """实心菱形（当前版本卡左侧的标识）"""
     dpr = 2
@@ -354,8 +525,8 @@ QSS_TEMPLATE = """
 #RailBtn:checked {{ background: {ACCENT_SOFT}; }}
 
 #Glass {{
-  background: rgba(255,255,255,0.78);
-  border: 1px solid rgba(255,255,255,0.9);
+  background: {GLASS};
+  border: 1px solid {GLASS_BORDER};
   border-radius: 18px;
 }}
 #Title {{ color: {TEXT}; font-size: 17px; font-weight: bold; }}
@@ -369,21 +540,21 @@ QSS_TEMPLATE = """
 }}
 #NewsBig {{ color: {TEXT}; font-size: 25px; font-weight: bold; }}
 #NewsRow {{ background: transparent; border: none; border-radius: 9px; }}
-#NewsRow:hover {{ background: rgba(255,255,255,0.8); }}
+#NewsRow:hover {{ background: {HOVER}; }}
 #LinkBtn {{ background: transparent; border: none; color: #4a7fb5; font-size: 12px; padding: 2px 4px; }}
 #LinkBtn:hover {{ text-decoration: underline; }}
 
 #VerRow {{
-  background: rgba(255,255,255,0.62); border: 1px solid {LINE_SOFT};
+  background: {ROW}; border: 1px solid {LINE_SOFT};
   border-radius: 14px;
 }}
-#VerRow:hover {{ background: rgba(255,255,255,0.94); }}
+#VerRow:hover {{ background: {ROW_HOVER}; }}
 
 #JavaRow {{
-  background: rgba(255,255,255,0.62); border: 1px solid {LINE_SOFT};
+  background: {ROW}; border: 1px solid {LINE_SOFT};
   border-radius: 12px;
 }}
-#JavaRow:hover {{ background: rgba(255,255,255,0.95); }}
+#JavaRow:hover {{ background: {ROW_HOVER}; }}
 #JavaTag {{
   color: {ACCENT_DARK}; font-size: 11px; font-weight: bold;
   background: {ACCENT_SOFT}; border-radius: 8px; padding: 3px 9px;
@@ -397,14 +568,14 @@ QSS_TEMPLATE = """
   border-radius: 14px;
 }}
 #ChipOn {{
-  background: {ACCENT}; color: #ffffff; border: none; border-radius: 9px;
+  background: {ACCENT}; color: {ON_ACCENT}; border: none; border-radius: 9px;
   padding: 5px 13px; font-size: 12px;
 }}
 #ChipOff {{
-  background: transparent; color: #5d676e; border: 1px solid {LINE_SOFT};
+  background: transparent; color: {SEG_TEXT}; border: 1px solid {LINE_SOFT};
   border-radius: 9px; padding: 5px 13px; font-size: 12px;
 }}
-#ChipOff:hover {{ background: rgba(255,255,255,0.85); color: {TEXT}; }}
+#ChipOff:hover {{ background: {HOVER}; color: {TEXT}; }}
 #DotsBtn {{
   background: transparent; border: none; color: {SUB};
   font-size: 15px; font-weight: bold;
@@ -412,12 +583,12 @@ QSS_TEMPLATE = """
 #DotsBtn:hover {{ background: {SURFACE}; border-radius: 8px; color: {TEXT}; }}
 
 QLineEdit, QComboBox {{
-  background: #f4f2ea; border: 1px solid {LINE}; border-radius: 10px;
+  background: {FIELD}; border: 1px solid {LINE}; border-radius: 10px;
   padding: 9px 12px; color: {TEXT}; font-size: 13px;
 }}
-QLineEdit:hover, QComboBox:hover {{ background: #efede4; }}
+QLineEdit:hover, QComboBox:hover {{ background: {FIELD_HOVER}; }}
 QLineEdit:focus, QComboBox:focus {{
-  background: #ffffff; border: 1px solid {ACCENT};
+  background: {CARD}; border: 1px solid {ACCENT};
 }}
 QComboBox::drop-down {{ border: none; width: 26px; }}
 QComboBox::down-arrow {{
@@ -426,16 +597,16 @@ QComboBox::down-arrow {{
 /* 下拉弹层样式由 polish_combo() 逐次套用（画在 viewport 上），这里不设全局规则 */
 
 #PrimaryBtn {{
-  background: {ACCENT}; color: white; border: none; border-radius: 10px;
+  background: {ACCENT}; color: {ON_ACCENT}; border: none; border-radius: 10px;
   padding: 9px 20px; font-size: 13px; font-weight: bold;
 }}
 #PrimaryBtn:hover {{ background: {ACCENT_HOVER}; }}
 #PrimaryBtn:disabled {{ background: {ACCENT_SOFT2}; }}
 #GhostBtn {{
-  background: rgba(255,255,255,0.85); color: #465056;
+  background: {HOVER}; color: {BTN_TEXT};
   border: 1px solid {LINE}; border-radius: 10px; padding: 8px 16px; font-size: 13px;
 }}
-#GhostBtn:hover {{ background: #ffffff; }}
+#GhostBtn:hover {{ background: {CARD}; }}
 #SearchBtn {{
   background: {ACCENT_SOFT}; color: {ACCENT_DARK};
   border: 1px solid {ACCENT_LINE}; border-radius: 9px; font-size: 13px;
@@ -449,11 +620,11 @@ QComboBox::down-arrow {{
 #DangerBtn:hover {{ text-decoration: underline; }}
 
 QListWidget {{
-  background: rgba(255,255,255,0.55); border: 1px solid {LINE_SOFT}; border-radius: 14px;
+  background: {ROW}; border: 1px solid {LINE_SOFT}; border-radius: 14px;
   padding: 4px; font-size: 13px; color: {TEXT};
 }}
 QListWidget::item {{ padding: 9px 10px; border-radius: 9px; margin: 2px; }}
-QListWidget::item:hover {{ background: rgba(255,255,255,0.9); }}
+QListWidget::item:hover {{ background: {ROW_HOVER}; }}
 QListWidget::item:selected {{ background: {ACCENT_SOFT2}; color: {ACCENT_DARK}; }}
 
 QProgressBar {{
@@ -469,12 +640,12 @@ QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 3px; }}
 QSlider::add-page:horizontal {{ background: rgba(0,0,0,0.09); border-radius: 3px; }}
 QSlider::handle:horizontal {{
   width: 16px; height: 16px; margin: -6px 0; border-radius: 8px;
-  background: #ffffff; border: 2px solid {ACCENT};
+  background: {CARD}; border: 2px solid {ACCENT};
 }}
-QCheckBox {{ color: #465056; font-size: 13px; spacing: 8px; }}
+QCheckBox {{ color: {BTN_TEXT}; font-size: 13px; spacing: 8px; }}
 QCheckBox::indicator {{
   width: 16px; height: 16px; border-radius: 6px;
-  border: 1px solid {LINE}; background: #ffffff;
+  border: 1px solid {LINE}; background: {CARD};
 }}
 QCheckBox::indicator:checked {{
   background: {ACCENT}; border: 1px solid {ACCENT};
@@ -482,28 +653,28 @@ QCheckBox::indicator:checked {{
 }}
 
 #LogView {{
-  background: rgba(255,255,255,0.82); color: #3d4a44; border: 1px solid {LINE_SOFT};
+  background: {ROW}; color: {LOG_TEXT}; border: 1px solid {LINE_SOFT};
   border-radius: 14px; padding: 12px; font-family: Consolas, Menlo, monospace; font-size: 12px;
   selection-background-color: {ACCENT_SOFT2}; selection-color: {ACCENT_DARK};
 }}
 #VerLabel {{ color: {SUB}; font-size: 13px; }}
 #SplitLeft {{
-  background: {ACCENT}; color: white; border: none;
+  background: {ACCENT}; color: {ON_ACCENT}; border: none;
   border-top-left-radius: 12px; border-bottom-left-radius: 12px;
   padding: 0 30px; font-size: 17px; font-weight: bold;
 }}
 #SplitLeft:hover {{ background: {ACCENT_HOVER}; }}
 #SplitRight {{
-  background: {ACCENT}; color: white; border: none; border-left: 1px solid rgba(255,255,255,0.35);
+  background: {ACCENT}; color: {ON_ACCENT}; border: none; border-left: 1px solid {ON_ACCENT_LINE};
   border-top-right-radius: 12px; border-bottom-right-radius: 12px;
 }}
 #SplitRight:hover {{ background: {ACCENT_HOVER}; }}
 #SegOn {{
-  background: white; color: {TEXT}; border: none; border-radius: 9px;
+  background: {CARD}; color: {TEXT}; border: none; border-radius: 9px;
   padding: 6px 18px; font-size: 13px; font-weight: bold;
 }}
 #SegOff {{
-  background: transparent; color: #5d676e; border: none; border-radius: 9px;
+  background: transparent; color: {SEG_TEXT}; border: none; border-radius: 9px;
   padding: 6px 18px; font-size: 13px;
 }}
 #SegOff:hover {{ color: {TEXT}; }}
@@ -511,10 +682,10 @@ QScrollArea {{ background: transparent; border: none; }}
 QScrollBar:vertical {{ background: transparent; width: 9px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: rgba(0,0,0,0.16); border-radius: 4px; min-height: 30px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
-#Toast {{ background: white; border-radius: 16px; border: 1px solid {LINE_SOFT}; }}
+#Toast {{ background: {CARD}; border-radius: 16px; border: 1px solid {LINE_SOFT}; }}
 #ToastTitle {{ color: {TEXT}; font-size: 13px; font-weight: bold; }}
 #ToastSub {{ color: {SUB}; font-size: 12px; }}
-#DLPopup {{ background: rgba(255,255,255,0.985); border-radius: 14px;
+#DLPopup {{ background: {POPUP}; border-radius: 14px;
            border: 1px solid {LINE_SOFT}; }}
 #DLHead {{ color: {TEXT}; font-size: 12.5px; font-weight: bold; }}
 #DLRow {{ background: {SURFACE}; border-radius: 10px; border: 1px solid {LINE_SOFT}; }}
@@ -524,7 +695,7 @@ QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
 #DLCancel {{ background: transparent; border: none; border-radius: 10px; }}
 #DLCancel:hover {{ background: rgba(0,0,0,0.07); }}
 QMenu {{
-  background: rgba(255,255,255,0.99); border: 1px solid {LINE_SOFT};
+  background: {POPUP}; border: 1px solid {LINE_SOFT};
   border-radius: 14px; padding: 6px;
 }}
 QMenu::item {{ padding: 9px 26px 9px 14px; border-radius: 9px; color: {TEXT}; font-size: 13px; }}
@@ -534,16 +705,22 @@ QMenu::separator {{ height: 1px; background: {LINE_SOFT}; margin: 5px 10px; }}
 
 
 def build_qss():
-    """按当前主题生成 QSS（改颜色后调用即可整体换肤）"""
+    """按当前主题生成 QSS（改明暗/颜色后调用即可整体换肤）"""
     c = theme_colors()
     return QSS_TEMPLATE.format(
         ACCENT=c["accent"], ACCENT_HOVER=c["accent_hover"],
         ACCENT_SOFT=c["accent_soft"], ACCENT_SOFT2=c["accent_soft2"],
         ACCENT_DARK=c["accent_dark"], ACCENT_LINE=c["accent_line"],
         LINE=c["line"], LINE_SOFT=c["line_soft"], SURFACE=c["surface"],
+        CARD=c["card"], FIELD=c["field"], FIELD_HOVER=c["field_hover"],
+        HOVER=c["hover"], TEXT=c["text"], SUB=c["sub"],
+        BTN_TEXT=c["btn_text"], SEG_TEXT=c["seg_text"], LOG_TEXT=c["log_text"],
+        ON_ACCENT=c["on_accent"],
+        ON_ACCENT_LINE="rgba(255,255,255,0.35)" if c["dark"] else "rgba(0,0,0,0.12)",
+        GLASS=c["glass"], GLASS_BORDER=c["glass_border"],
+        ROW=c["row"], ROW_HOVER=c["row_hover"], POPUP=c["popup"],
         CHECK_ICON=_ensure_check_icon(),
         ARROW_ICON=_ensure_arrow_icon(),
-        TEXT=TEXT, SUB=SUB,
     )
 
 
@@ -849,7 +1026,7 @@ class _ComboListView(QListView):
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.viewport().rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(QPen(QColor(self.card_line), 1))
-        p.setBrush(QColor("#ffffff"))
+        p.setBrush(QColor(theme_colors()["card"]))
         p.drawRoundedRect(r, 12, 12)
         p.end()
         super().paintEvent(ev)
@@ -1114,13 +1291,13 @@ def paint_window_bg(win, extra_border=True):
             p.drawPixmap((w - bg_pm.width()) // 2, (h - bg_pm.height()) // 2, bg_pm)
 
     if bg_pm is None:
-        # 柔光斑：主题色/冷调/暖奶色各一层，压得很淡，保持奶白为主
+        # 柔光斑：主题色 + 环境色，压得很淡。暗色下换成冷调微光，避免奶白斑把深底染灰。
         warm = QColor(c["accent"])
-        warm.setAlpha(16)
-        cool = QColor("#bcd3ea")
-        cool.setAlpha(18)
-        cream = QColor("#ffe9c9")
-        cream.setAlpha(46)
+        warm.setAlpha(20 if c.get("dark") else 16)
+        cool = QColor("#bcd3ea" if not c.get("dark") else "#5c7791")
+        cool.setAlpha(20 if c.get("dark") else 18)
+        cream = QColor("#ffe9c9" if not c.get("dark") else "#436a63")
+        cream.setAlpha(48 if not c.get("dark") else 26)
         blobs = [(0.88, 0.10, 0.58, cool), (0.46, 0.86, 0.72, cream),
                  (0.02, 0.62, 0.50, warm), (1.02, 0.94, 0.50, cream),
                  (0.20, 0.04, 0.62, cream)]
@@ -1218,7 +1395,7 @@ class RailButton(QPushButton):
         super().__init__(parent)
         self.setObjectName("RailBtn")
         self.setFixedSize(46, 46)
-        self.setIcon(QIcon(make_icon(icon_name)))
+        set_themed_icon(self, icon_name, 22, "seg_text", 1.9)
         self.setIconSize(QSize(22, 22))
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
@@ -1251,6 +1428,8 @@ class DLBall(QWidget):
             tip = f"{tr('下载中')} · {pct}%"
             if count > 1:
                 tip += f" · {count}{tr(' 个任务')}"
+        elif state == "launch":
+            tip = f"{tr('启动中')} · {pct}% · {tr('点击取消')}"
         elif state == "server":
             tip = f"{tr('服务器运行中')} · {tr('内存')} {pct}%"
         elif state == "done":
@@ -1293,8 +1472,8 @@ class DLBall(QWidget):
         pen = QPen(ring, 3)
         pen.setCapStyle(Qt.RoundCap)
         p.setPen(pen)
-        pct = self._pct if self._state in ("run", "server") else 100
-        if self._state == "run":
+        pct = self._pct if self._state in ("run", "server", "launch") else 100
+        if self._state in ("run", "launch"):
             pct = max(3, pct)
         p.drawArc(r, 90 * 16, int(-max(1, pct) * 3.6 * 16))
 
@@ -1315,9 +1494,9 @@ class DLBall(QWidget):
             p.drawLine(int(cx), int(cy - 6), int(cx), int(cy + 2))
             p.drawPoint(int(cx), int(cy + 6))
         else:
-            # 上半：图标（下载 / 服务器）；下半：百分比——进度就摆在球里面，多个任务是平均值
-            pm = make_icon("server" if self._state == "server" else "download",
-                           13, c["accent"], 1.9)
+            # 上半：图标（启动 / 下载 / 服务器）；下半：百分比——进度就摆在球里面
+            icon_name = {"launch": "play", "server": "server"}.get(self._state, "download")
+            pm = make_icon(icon_name, 13, c["accent"], 1.9)
             p.drawPixmap(int(cx - 6), 9, pm)
             p.setPen(QColor(c["accent_dark"]))
             f = p.font()
@@ -1464,7 +1643,7 @@ class DLPopup(QWidget):
         cancel = QPushButton()
         cancel.setObjectName("DLCancel")
         cancel.setFixedSize(20, 20)
-        cancel.setIcon(QIcon(make_icon("close", 11, "#7d878e", 1.9)))
+        set_themed_icon(cancel, "close", 11, "muted", 1.9)
         cancel.setIconSize(QSize(11, 11))
         cancel.setCursor(Qt.PointingHandCursor)
         cancel.setToolTip(tr("取消"))
@@ -1964,7 +2143,7 @@ class _CFKeyGuide(QWidget):
         title.setStyleSheet(f"color:{TEXT}; font-size:14px; font-weight:bold;")
         lay.addWidget(title)
 
-        body = QLabel(tr("这是 CurseForge 官方的规矩：不开放匿名搜索，每把 Key 绑在申请人的账号上，所以只能由你本人申请一次（免费，一两分钟，长期有效）。拿到后粘到下面，启动器会先验证再保存。"))
+        body = QLabel(tr("这是 CurseForge 官方的规矩：不开放匿名搜索，每把 Key 绑在申请人的账号上，所以只能由你本人申请一次（免费，填表后由 Overwolf 审核，通过后邮件发 Key）。拿到后粘到下面，启动器会先验证再保存。"))
         body.setWordWrap(True)
         body.setObjectName("Hint")
         lay.addWidget(body)
@@ -1990,7 +2169,8 @@ class _CFKeyGuide(QWidget):
         row.addWidget(b_site)
         lay.addLayout(row)
 
-        self.state = QLabel(tr("申请地址：console.curseforge.com → API Keys → 新建 Key"))
+        self.state = QLabel(tr("申请地址：console.curseforge.com → API Keys → 新建 Key。"
+                               "审核通过后邮件发 Key，$2a$10$ 开头；作者后台那种 UUID 令牌不能用。"))
         self.state.setStyleSheet(f"color:{SUB}; font-size:11px;")
         self.state.setWordWrap(True)
         lay.addWidget(self.state)
@@ -2163,8 +2343,26 @@ class _ResGroupCard(QWidget):
         self.bar.set_expanded(on)
 
 
+class _ResDepCard(QFrame):
+    """可点击的前置 mod 卡片：点一下跳到启动器内下载页"""
+
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(tr("点击查看并下载这个前置"))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
+        e.accept()
+
+
 class _ResDepBlock(QWidget):
     """分组里的「前置资源」区：展开后先看要装的前置，再看版本列表"""
+
+    dep_clicked = Signal(dict)
 
     def __init__(self, deps, meta_text, icon_cache=None):
         super().__init__()
@@ -2173,19 +2371,21 @@ class _ResDepBlock(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(2, 8, 2, 8)
         lay.setSpacing(6)
-        head = QLabel(tr("前置资源"))
+        head = QLabel(tr("前置资源 · 点击下载"))
         head.setStyleSheet(f"color:{SUB}; font-size:12px; font-weight:bold;"
                            " background: transparent; padding-left: 2px;")
         lay.addWidget(head)
         self.icon_labels = []
         cache = icon_cache or {}
         for d in deps:
-            card = QFrame()
+            card = _ResDepCard()
             card.setObjectName("ResDepCard")
             card.setStyleSheet(
-                f"#ResDepCard {{ background:#ffffff; border:1px solid {c['line']};"
-                " border-radius:12px; }}"
+                f"#ResDepCard {{ background:{c['card']}; border:1px solid {c['line']};"
+                " border-radius:12px; }"
+                "#ResDepCard:hover { border-color: " + c["accent"] + "; }"
                 "#ResDepCard QLabel { background: transparent; border: none; }")
+            card.clicked.connect(lambda _d=d: self.dep_clicked.emit(_d))
             rl = QHBoxLayout(card)
             rl.setContentsMargins(12, 10, 14, 10)
             rl.setSpacing(12)
@@ -3259,6 +3459,7 @@ class DownloadPage(QWidget):
         cached = st["_ver_cache"].get(slug)
         if cached is not None:
             self._res_render_versions(rtype, cached)
+            self._ask_duplicate_once(rtype, slug, cached)
             return
         if (st.get("_rv_slug") == slug and st.get("_rv") is not None
                 and st["_rv"].isRunning()):
@@ -3274,17 +3475,17 @@ class DownloadPage(QWidget):
         c = theme_colors()
         return f"""
             QWidget#ResDetail {{ background: transparent; }}
-            #ResModCard {{ background: #ffffff; border: 1px solid {c['line']};
+            #ResModCard {{ background: {c['card']}; border: 1px solid {c['line']};
                             border-radius: 14px; }}
             #ResModCard QLabel {{ background: transparent; border: none; }}
-            #ResGroupCard {{ background: #ffffff; border: 1px solid {c['line']};
+            #ResGroupCard {{ background: {c['card']}; border: 1px solid {c['line']};
                              border-radius: 12px; }}
             #ResGroupCard QLabel {{ background: transparent; border: none; }}
             #ResGroupBar {{ background: transparent; }}
             #ResFileRow {{ background: transparent; border-radius: 9px; }}
-            #ResFileRow:hover {{ background: #f6f8f7; }}
+            #ResFileRow:hover {{ background: {c['hover']}; }}
             #ResFileRow[sel="true"] {{ background: {c['accent_soft']}; }}
-            #ResTabOn {{ background: {c['accent']}; color: #ffffff; border: none;
+            #ResTabOn {{ background: {c['accent']}; color: {c['on_accent']}; border: none;
                          border-radius: 15px; padding: 5px 15px; font-size: 12px; }}
             #ResTabOff {{ background: transparent; color: {c['accent_dark']};
                           border: none; border-radius: 15px; padding: 5px 15px;
@@ -3532,6 +3733,7 @@ class DownloadPage(QWidget):
             if dep_seen:
                 deps = list(dep_seen.values())
                 blk = _ResDepBlock(deps, self._mod_meta, self._icon_cache)
+                blk.dep_clicked.connect(lambda d, k=rtype: self.open_dep(k, d))
                 rows.append(blk)
                 st["dep_blocks"].append(blk)
                 self._load_icons(deps)
@@ -3576,6 +3778,90 @@ class DownloadPage(QWidget):
         if slug:
             st["_ver_cache"][slug] = vs
         self._res_render_versions(rtype, vs)
+        self._ask_duplicate_once(rtype, slug, vs)
+
+    def _ask_duplicate_once(self, rtype, slug, vs):
+        """每个资源最多弹一次多版本选择，避免反复进详情页打扰"""
+        st = self.res[rtype]
+        if st.get("_asked_slug") == slug:
+            return
+        st["_asked_slug"] = slug
+        try:
+            self._maybe_pick_duplicate(rtype, vs)
+        except Exception:
+            pass
+
+    def open_dep(self, rtype, dep):
+        """前置 mod 点击：跳到启动器内下载页（复用资源详情流程）。"""
+        slug = dep.get("slug") or ""
+        if not slug:
+            self.win.toast.show_result(False, tr("这个前置没有可用的资源编号"))
+            return
+        h = {
+            "slug": slug, "title": dep.get("title") or slug,
+            "desc": dep.get("desc", ""), "icon": dep.get("icon", ""),
+            "author": "", "downloads": dep.get("downloads", 0),
+            "versions": [], "updated": dep.get("updated", ""),
+            "source": dep.get("source") or "modrinth",
+            "rtype": dep.get("rtype") or "mod",
+            "website": dep.get("website", ""),
+        }
+        # 前置项目类型可能不是当前分类（如 mod 依赖另一个 mod），用自带 rtype
+        target = h["rtype"] if h["rtype"] in self.res else rtype
+        item = QListWidgetItem()
+        item.setData(Qt.UserRole, h)
+        self.res_open_detail(target, item)
+
+    def _current_mc(self):
+        """当前选中游戏版本的基础 MC 号（如 26.3-forge -> 26.3）"""
+        vid = getattr(self.win, "version", "") or ""
+        m = re.match(r"\s*(\d+\.\d+(?:\.\d+)?)", vid)
+        return m.group(1) if m else ""
+
+    def _maybe_pick_duplicate(self, rtype, vs):
+        """同一游戏版本匹配到多个文件时弹窗让用户选（如两个都是 26.3 Forge）。"""
+        mc = self._current_mc()
+        if not mc:
+            return
+        cands = []
+        for v in vs or []:
+            gvs = [str(g) for g in (v.get("game_versions") or [])]
+            if any(_mc_base(g) == mc for g in gvs):
+                cands.append(v)
+        if len(cands) < 2:
+            return
+        # 已经手动选过就不重复弹
+        if (self.res[rtype].get("sel_ver") or {}).get("id") in {c.get("id") for c in cands}:
+            return
+        menu = round_menu(self)
+        head = menu.addAction(f"{tr('发现 ') }{len(cands)}{tr(' 个匹配 ')}{mc}{tr(' 的版本，请选择：')}")
+        head.setEnabled(False)
+        menu.addSeparator()
+        chosen = []
+
+        def on_pick(v):
+            chosen.append(v)
+
+        for v in cands[:12]:
+            lds = [RES_LOADER_NAME.get(x, x.title()) for x in (v.get("loaders") or [])]
+            lname = "/".join(lds)
+            fname = v.get("name") or v.get("number") or ""
+            # 文件名已经带加载器名时不要再重复一遍
+            if lname and fname.lower().startswith(lname.lower()):
+                lname = ""
+            label = " ".join(x for x in [lname, fname] if x)
+            act = menu.addAction(label[:70])
+            act.triggered.connect(lambda _=False, vv=v: on_pick(vv))
+        menu.exec(QCursor.pos())
+        if chosen:
+            st = self.res[rtype]
+            st["sel_ver"] = chosen[0]
+            hint = st.get("detail_hint")
+            if hint is not None:
+                hint.setText(f"{tr('已选：')}{chosen[0].get('name', '')}")
+            for r in st.get("rows", []):
+                if getattr(r, "v", None) is not None:
+                    r.set_selected(r.v.get("id") == chosen[0].get("id"))
 
     def res_install(self, rtype):
         st = self.res[rtype]
@@ -3915,6 +4201,300 @@ class AccountsPage(QWidget):
         self.refresh()
 
 
+class SkinCard(QFrame):
+    """皮肤卡片：3D 缩略图 + 名字，点一下就给当前账户换上。"""
+    clicked = Signal(str)
+
+    def __init__(self, skin, active=False, parent=None):
+        super().__init__(parent)
+        self.skin_id = skin["id"]
+        self.setObjectName("Glass")
+        self.setFixedSize(128, 168)
+        self.setCursor(Qt.PointingHandCursor)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 8, 6, 8)
+        lay.setSpacing(4)
+
+        thumb = QLabel()
+        thumb.setAlignment(Qt.AlignCenter)
+        thumb.setPixmap(skin_render.skin_thumbnail(skin["id"], 112, 126))
+        lay.addWidget(thumb, 0, Qt.AlignCenter)
+
+        name = QLabel(skin["name"])
+        name.setObjectName("RowName")
+        name.setAlignment(Qt.AlignCenter)
+        lay.addWidget(name)
+
+        if active:
+            badge = QLabel(tr("使用中"))
+            badge.setObjectName("Badge")
+            badge.setAlignment(Qt.AlignCenter)
+            lay.addWidget(badge)
+
+    def mousePressEvent(self, e):
+        self.clicked.emit(self.skin_id)
+        e.accept()
+
+
+class SkinPage(QWidget):
+    """皮肤库：左侧账户 3D 预览，右侧分类皮肤。"""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.accounts = []
+        self.current = None
+        self.current_skin_key = ""
+        self.version = ""
+        self.mc_version = ""
+        self.supported = False
+        self._apply_thread = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(32, 24, 32, 16)
+        outer.setSpacing(14)
+        title = QLabel(tr("皮肤选择器"))
+        title.setObjectName("Title")
+        outer.addWidget(title)
+
+        body = QHBoxLayout()
+        body.setSpacing(18)
+        outer.addLayout(body, 1)
+
+        # ---- 左侧：当前账户 + 3D 预览 ----
+        left = QFrame()
+        left.setObjectName("Glass")
+        left.setFixedWidth(268)
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(18, 18, 18, 18)
+        ll.setSpacing(10)
+
+        acc_tip = QLabel(tr("当前账户"))
+        acc_tip.setObjectName("Hint")
+        ll.addWidget(acc_tip)
+        self.acc_chip = QLabel("")
+        self.acc_chip.setObjectName("Badge")
+        self.acc_chip.setAlignment(Qt.AlignCenter)
+        self.acc_chip.setMinimumHeight(30)
+        ll.addWidget(self.acc_chip)
+
+        self.support_tip = QLabel("")
+        self.support_tip.setObjectName("Hint")
+        self.support_tip.setWordWrap(True)
+        self.support_tip.setAlignment(Qt.AlignCenter)
+        ll.addWidget(self.support_tip)
+
+        self.preview = skin_render.SkinPreviewWidget(left)
+        self.preview.setMinimumHeight(260)
+        ll.addWidget(self.preview, 1)
+
+        drag = QLabel("✧ " + tr("拖动以旋转"))
+        drag.setObjectName("Hint")
+        drag.setAlignment(Qt.AlignCenter)
+        ll.addWidget(drag)
+
+        self.edit_btn = QPushButton(tr("编辑皮肤"))
+        self.edit_btn.setObjectName("PrimaryBtn")
+        self.edit_btn.setCursor(Qt.PointingHandCursor)
+        self.edit_btn.setToolTip(tr("导入本地 PNG 皮肤（64×64 或 64×32）"))
+        self.edit_btn.clicked.connect(self.edit_skin)
+        ll.addWidget(self.edit_btn)
+
+        self.switch_btn = QPushButton(tr("切换账户"))
+        self.switch_btn.setObjectName("GhostBtn")
+        self.switch_btn.setCursor(Qt.PointingHandCursor)
+        self.switch_btn.clicked.connect(self.show_account_menu)
+        ll.addWidget(self.switch_btn)
+        body.addWidget(left)
+
+        # ---- 右侧：分类皮肤 ----
+        right = QScrollArea()
+        right.setWidgetResizable(True)
+        right.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.host = QWidget()
+        self.host.setStyleSheet("background: transparent;")
+        self.host_lay = QVBoxLayout(self.host)
+        self.host_lay.setContentsMargins(4, 4, 8, 8)
+        self.host_lay.setSpacing(12)
+        right.setWidget(self.host)
+        body.addWidget(right, 1)
+
+    def refresh(self):
+        t = ApiThread("GET", "/api/accounts", timeout=20)
+        t.done.connect(self.on_accounts)
+        t.start()
+        self._acc_thread = t
+
+        vt = ApiThread("GET", "/api/versions_detail", timeout=20)
+        vt.done.connect(self.on_versions)
+        vt.start()
+        self._ver_thread = vt
+
+    def on_accounts(self, d):
+        self.accounts = d.get("accounts", [])
+        offline = [a for a in self.accounts if a.get("type") == "offline"]
+        sel = d.get("selected")
+        acc = next((a for a in offline if a.get("id") == sel),
+                   offline[0] if offline else None)
+        self.set_account(acc)
+
+    def on_versions(self, d):
+        self.version = d.get("selected") or ""
+        item = next((v for v in d.get("versions", []) if v.get("id") == self.version), {})
+        self.mc_version = item.get("vanilla") or self.version
+        m = re.match(r"\s*(\d+)\.(\d+)(?:\.(\d+))?", str(self.mc_version or ""))
+        if not m:
+            self.supported = False
+        else:
+            t = tuple(int(x or 0) for x in m.groups())
+            t = t + (0,) * (3 - len(t))
+            self.supported = (1, 9, 0) <= t <= (26, 3, 0)
+        self._refresh_state()
+
+    def set_account(self, acc):
+        if acc and acc.get("type") != "offline":
+            acc = next((a for a in self.accounts if a.get("type") == "offline"), None)
+        self.current = acc
+        self.acc_chip.setText(acc.get("name") if acc else tr("未选择账户"))
+        key = ((acc or {}).get("skin") or {}).get("key") or ""
+        info = skin_render.skin_info(key) or SKINS[0]
+        self.current_skin_key = info["id"]
+        self.preview.set_skin(skin_render.skin_image(info["id"]),
+                              info.get("model") == "slim",
+                              skin_render.cape_image(info.get("cape")))
+        self._refresh_state()
+
+    def _refresh_state(self):
+        ver = self.mc_version or self.version
+        if not self.current:
+            self.support_tip.setText(tr("请先添加离线账户"))
+        elif not self.supported:
+            self.support_tip.setText(
+                f"{tr('当前游戏')} {ver} {tr('不支持离线皮肤，仅 1.9～26.3 可用')}")
+        else:
+            self.support_tip.setText(
+                f"{tr('当前游戏')} {ver} {tr('· 离线皮肤可用')}")
+        self.edit_btn.setEnabled(bool(self.current) and self.supported)
+        self.switch_btn.setEnabled(bool(self.accounts))
+        self._build_cards()
+
+    def show_account_menu(self):
+        offline = [a for a in self.accounts if a.get("type") == "offline"]
+        if not offline:
+            self.win.toast.show_result(False, tr("皮肤库只支持离线账户，请先添加一个离线账户"))
+            return
+        menu = round_menu(self)
+        for acc in offline:
+            label = f"{acc.get('name', '')} · {tr('离线')}"
+            act = menu.addAction(label)
+            act.triggered.connect(lambda _=False, a=acc: self.set_account(a))
+        menu.exec(self.switch_btn.mapToGlobal(QPoint(0, self.switch_btn.height())))
+
+    def _build_cards(self):
+        while self.host_lay.count():
+            item = self.host_lay.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+        for cat in ("幻想", "科幻", "自然", "可爱", "经典"):
+            skins = [s for s in SKINS if s["category"] == cat]
+            if not skins:
+                continue
+            head = QLabel(f"⌃ {tr(cat)}")
+            head.setObjectName("RowName")
+            self.host_lay.addWidget(head)
+            grid = QGridLayout()
+            grid.setSpacing(12)
+            for i, skin in enumerate(skins):
+                card = SkinCard(skin, skin["id"] == self.current_skin_key)
+                card.setEnabled(bool(self.current) and self.supported)
+                card.clicked.connect(self.apply_skin)
+                grid.addWidget(card, i // 4, i % 4)
+            self.host_lay.addLayout(grid)
+        self.host_lay.addStretch()
+
+    def apply_skin(self, skin_key, png_b64=None, name=None, variant=None):
+        if not self.current or self.current.get("type") != "offline":
+            self.win.toast.show_result(False, tr("皮肤库只支持离线账户"))
+            return
+        if not self.supported:
+            self.win.toast.show_result(False, tr("当前游戏版本不在 1.9～26.3 范围内，不支持离线皮肤"))
+            return
+        info = skin_render.skin_info(skin_key) or {}
+        payload = {
+            "account_id": self.current.get("id"),
+            "skin_key": skin_key,
+            "name": name or info.get("name") or "skin",
+            "variant": variant or ("SLIM" if info.get("model") == "slim" else "CLASSIC"),
+            "png": png_b64 if png_b64 is not None else info.get("png"),
+            "cape": info.get("cape") or "",
+            "cape_png": (skin_render.cape_png_b64(info.get("cape"))
+                         if info.get("cape") else ""),
+            "version": self.version or getattr(self.win, "version", ""),
+        }
+        self.edit_btn.setEnabled(False)
+        t = ApiThread("POST", "/api/skins/apply", payload, timeout=90)
+        t.done.connect(lambda d, k=skin_key: self.on_applied(d, k))
+        t.start()
+        self._apply_thread = t
+
+    def on_applied(self, d, skin_key):
+        self.edit_btn.setEnabled(True)
+        if not d.get("ok"):
+            self.win.toast.show_result(False, d.get("error", tr("换肤失败")))
+            return
+        if self.current is not None:
+            self.current["skin"] = d.get("skin") or {}
+        self.current_skin_key = skin_key
+        info = skin_render.skin_info(skin_key)
+        if info:
+            self.preview.set_skin(skin_render.skin_image(skin_key),
+                                  info.get("model") == "slim",
+                                  skin_render.cape_image(info.get("cape")))
+        else:
+            # 本地导入的皮肤：直接从文件重新解码一张给预览用
+            try:
+                raw = base64.b64decode(self._last_import_b64 or "")
+                img = QImage()
+                img.loadFromData(raw, "PNG")
+                self.preview.set_skin(img.convertToFormat(QImage.Format_ARGB32),
+                                      (d.get("skin") or {}).get("variant") == "SLIM")
+            except Exception:
+                pass
+        self._build_cards()
+        msg = d.get("message") or (tr("已应用皮肤：") + str((d.get("skin") or {}).get("name", "")))
+        self.win.toast.show_result(True, msg)
+
+    def edit_skin(self):
+        if not self.current or self.current.get("type") != "offline":
+            self.win.toast.show_result(False, tr("皮肤库只支持离线账户"))
+            return
+        if not self.supported:
+            self.win.toast.show_result(False, tr("当前游戏版本不在 1.9～26.3 范围内，不支持离线皮肤"))
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("选择皮肤 PNG"), "", "PNG 图片 (*.png)")
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+                raise RuntimeError(tr("不是有效的 PNG 文件"))
+            w = int.from_bytes(raw[16:20], "big")
+            h = int.from_bytes(raw[20:24], "big")
+            if (w, h) not in ((64, 64), (64, 32)):
+                raise RuntimeError(tr("皮肤必须是 64×64 或 64×32 的 PNG"))
+            b64 = base64.b64encode(raw).decode("ascii")
+        except Exception as e:
+            self.win.toast.show_result(False, str(e))
+            return
+        self._last_import_b64 = b64
+        self.apply_skin("__custom__", png_b64=b64,
+                        name=os.path.splitext(os.path.basename(path))[0],
+                        variant="CLASSIC")
+
+
 class SettingsPage(QWidget):
     def __init__(self, win):
         super().__init__()
@@ -4078,7 +4658,7 @@ class SettingsPage(QWidget):
         cf_row.setSpacing(12)
         cf_row.addLayout(field(tr("CurseForge API Key"), self.cf_edit,
                                tr("资源中心选 CurseForge 搜索下载时需要。"
-                                  "developer.curseforge.com 注册账号后免费申请")), 3)
+                                  "console.curseforge.com 提交申请，审核通过后邮件发 Key")), 3)
         cf_row.addWidget(b_cf_apply, 0, Qt.AlignBottom)
         cf_row.addWidget(b_cf_site, 0, Qt.AlignBottom)
         cl.addLayout(cf_row)
@@ -4139,10 +4719,20 @@ class SettingsPage(QWidget):
         ltitle = QLabel(tr("外观"))
         ltitle.setObjectName("RowName")
         ll.addWidget(ltitle)
-        lhint = QLabel(tr("自定义主题色 / 背景色 / 背景图片 / 动态壁纸 / 窗口透明度，改完立即生效并自动保存。"))
+        lhint = QLabel(tr("明暗模式 / 主题色 / 背景色 / 背景图片 / 动态壁纸 / 窗口透明度，改完立即生效并自动保存。"))
         lhint.setObjectName("Hint")
         lhint.setWordWrap(True)
         ll.addWidget(lhint)
+
+        # 明暗模式：浅色 / 暗黑 / 跟随系统
+        self.mode_combo = RoundCombo()
+        for _mk, _ml in (("light", tr("浅色")), ("dark", tr("暗黑")),
+                         ("system", tr("跟随系统"))):
+            self.mode_combo.addItem(_ml, _mk)
+        _mode_i = self.mode_combo.findData(str(THEME.get("mode") or "light"))
+        self.mode_combo.setCurrentIndex(max(0, _mode_i))
+        self.mode_combo.currentIndexChanged.connect(self.on_mode_changed)
+        ll.addLayout(field(tr("配色模式"), self.mode_combo))
 
         self.accent_btn = QPushButton()
         self.accent_btn.setFixedSize(52, 30)
@@ -4272,6 +4862,13 @@ class SettingsPage(QWidget):
         self.wp_combo.blockSignals(True)
         self.wp_combo.setCurrentIndex(max(0, _wp_i))
         self.wp_combo.blockSignals(False)
+        _m_i = self.mode_combo.findData(str(THEME.get("mode") or "light"))
+        self.mode_combo.blockSignals(True)
+        self.mode_combo.setCurrentIndex(max(0, _m_i))
+        self.mode_combo.blockSignals(False)
+
+    def on_mode_changed(self, i):
+        self.win.apply_theme(mode=self.mode_combo.itemData(i))
 
     def pick_accent(self):
         col = QColorDialog.getColor(QColor(THEME["accent"]), self, tr("选择主题色"))
@@ -4351,7 +4948,9 @@ class SettingsPage(QWidget):
         else:
             warn_card(self, tr("Key 没通过校验"),
                       (d.get("error") or tr("未知错误"))
-                      + "\n\n" + tr("确认复制完整、没有多余空格；刚申请的 Key 可能需要等几分钟审核。"))
+                      + "\n\n" + tr("确认复制完整、没有多余空格。申请要人工审核，"
+                                    "通过后邮件里那串 $2a$10$ 开头的才是；"
+                                    "UUID 格式的作者令牌不能用来搜索下载。"))
 
     def save_isolate(self, checked):
         Api.post("/api/settings", {"isolate": bool(checked)})
@@ -5468,7 +6067,7 @@ class _ModRow(QFrame):
             b.setFixedSize(26, 26)
             b.setCursor(Qt.PointingHandCursor)
             b.setToolTip(tip)
-            b.setIcon(QIcon(make_icon(icon, 15, "#5d676e", 1.7)))
+            set_themed_icon(b, icon, 15, "seg_text", 1.7)
             b.setIconSize(QSize(15, 15))
             b.clicked.connect(slot)
             b.hide()
@@ -5551,10 +6150,10 @@ class _ModRow(QFrame):
                                    f"{('（' + self.item.get('latest_date', '') + '）') if self.item.get('latest_date') else ''}")
         # 禁用状态：按钮换成「启用」
         if self.item.get("enabled", True):
-            self.btn_toggle.setIcon(QIcon(make_icon("minus", 15, "#5d676e", 1.7)))
+            set_themed_icon(self.btn_toggle, "minus", 15, "seg_text", 1.7)
             self.btn_toggle.setToolTip(tr("禁用这个 Mod"))
         else:
-            self.btn_toggle.setIcon(QIcon(make_icon("plus_dot", 15, "#1fa04a", 1.7)))
+            set_themed_icon(self.btn_toggle, "plus_dot", 15, "accent", 1.7)
             self.btn_toggle.setToolTip(tr("启用这个 Mod"))
         self._paint_tile()
 
@@ -5609,7 +6208,7 @@ class ModsPage(QWidget):
         self.btn_back.setFixedSize(30, 30)
         self.btn_back.setCursor(Qt.PointingHandCursor)
         self.btn_back.setToolTip(tr("返回版本列表"))
-        self.btn_back.setIcon(QIcon(make_icon("back", 15, "#465056", 2.0)))
+        set_themed_icon(self.btn_back, "back", 15, "btn_text", 2.0)
         self.btn_back.setIconSize(QSize(15, 15))
         self.btn_back.clicked.connect(lambda: self.win.goto(5))
         head.addWidget(self.btn_back, 0, Qt.AlignVCenter)
@@ -5629,7 +6228,7 @@ class ModsPage(QWidget):
         self.btn_reload = QPushButton(tr("刷新"))
         self.btn_reload.setObjectName("ModBtn")
         self.btn_reload.setCursor(Qt.PointingHandCursor)
-        self.btn_reload.setIcon(QIcon(make_icon("refresh", 15, "#465056", 1.8)))
+        set_themed_icon(self.btn_reload, "refresh", 15, "btn_text", 1.8)
         self.btn_reload.clicked.connect(lambda: self.load(force=True))
         head.addWidget(self.btn_reload)
         lay.addLayout(head)
@@ -5638,8 +6237,8 @@ class ModsPage(QWidget):
         self.search.setObjectName("ModSearch")
         self.search.setPlaceholderText(tr("搜索 Mod 名称 / 描述 / 标签"))
         self.search.setClearButtonEnabled(True)
-        self.search.addAction(QIcon(make_icon("search", 15, "#8a949c", 1.8)),
-                              QLineEdit.LeadingPosition)
+        _search_act = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
+        set_themed_icon(_search_act, "search", 15, "muted", 1.8)
         self.search.textChanged.connect(self._on_search)
         lay.addWidget(self.search)
 
@@ -7984,7 +8583,7 @@ class MainWindow(QWidget):
         self.btn_plus = QPushButton()
         self.btn_plus.setObjectName("RailPlus")
         self.btn_plus.setFixedSize(44, 44)
-        self.btn_plus.setIcon(QIcon(make_icon("plus", 20, "#31373d", 1.7)))
+        set_themed_icon(self.btn_plus, "plus", 20, "seg_text", 1.7)
         self.btn_plus.setIconSize(QSize(20, 20))
         self.btn_plus.setCursor(Qt.PointingHandCursor)
         self.btn_plus.setToolTip(tr("添加或选择账户"))
@@ -8010,6 +8609,10 @@ class MainWindow(QWidget):
         self.btn_sponsor.setToolTip(tr("赞助支持（微信赞赏码）"))
         self.btn_sponsor.clicked.connect(self.show_sponsor)
         rl.addWidget(self.btn_sponsor)
+        self.btn_skin = RailButton("skin")
+        self.btn_skin.setToolTip(tr("皮肤库"))
+        self.btn_skin.clicked.connect(lambda: self.goto(9))
+        rl.addWidget(self.btn_skin)
         self.btn_account = RailButton("person")
         self.btn_account.setToolTip(tr("账户"))
         self.btn_account.clicked.connect(lambda: self.goto(2))
@@ -8042,7 +8645,7 @@ class MainWindow(QWidget):
         top.addWidget(self.btn_min)
         self.btn_close = QPushButton()
         self.btn_close.setFixedSize(30, 30)
-        self.btn_close.setIcon(QIcon(make_icon("close", 16, "#4a545c", 1.7)))
+        set_themed_icon(self.btn_close, "close", 16, "seg_text", 1.7)
         self.btn_close.setIconSize(QSize(16, 16))
         self.btn_close.setStyleSheet(
             "background: rgba(255,255,255,0.62); border:none; border-radius:15px;")
@@ -8059,6 +8662,7 @@ class MainWindow(QWidget):
         self.download = DownloadPage(self)
         self.accounts_page = AccountsPage(self)
         self.accounts_page.ok.connect(self.refresh_accounts)
+        self.skin_page = SkinPage(self)
         self.settings_page = SettingsPage(self)
         self.log_page = LogPage(self)
         self.versions_page = VersionsPage(self)
@@ -8067,7 +8671,8 @@ class MainWindow(QWidget):
         self.mods_page = ModsPage(self)
         for w in (self.home, self.download, self.accounts_page,
                   self.settings_page, self.log_page, self.versions_page,
-                  self.server_page, self.news_page, self.mods_page):
+                  self.server_page, self.news_page, self.mods_page,
+                  self.skin_page):
             self.stack.addWidget(w)
         cl.addWidget(self.stack, 1)
 
@@ -8089,7 +8694,7 @@ class MainWindow(QWidget):
 
         # 下载胶囊：直接浮在内容区左下角，不占任何布局格子；没有下载任务时整个隐藏
         self.dl_ball = DLBall(self.content)
-        self.dl_ball.clicked.connect(self.toggle_dl_popup)
+        self.dl_ball.clicked.connect(self._ball_clicked)
         self.dl_ball.hide()
 
         # 下载胶囊的浮层（就浮在内容区上，点空白处收起）
@@ -8127,7 +8732,7 @@ class MainWindow(QWidget):
 
     # ---------- 主题 ----------
     def load_theme(self):
-        """从 QSettings 读出上次保存的主题（主题色 / 背景色 / 透明度）"""
+        """从 QSettings 读出上次保存的主题（明暗 / 主题色 / 背景色 / 透明度）"""
         try:
             THEME["accent"] = self.settings.value("theme/accent", DEFAULT_THEME["accent"])
             THEME["bg"] = self.settings.value("theme/bg", DEFAULT_THEME["bg"])
@@ -8135,16 +8740,46 @@ class MainWindow(QWidget):
                                                          DEFAULT_THEME["opacity"]))
             THEME["bg_image"] = str(self.settings.value("theme/bg_image", "") or "")
             THEME["wp"] = str(self.settings.value("theme/wp", "off") or "off")
+            mode = str(self.settings.value("theme/mode", "light") or "light")
+            THEME["mode"] = mode if mode in ("light", "dark", "system") else "light"
             if THEME["wp"] not in WP_KINDS:
                 THEME["wp"] = "off"
         except Exception:
             THEME.update(DEFAULT_THEME)
+
+        # 内联样式的文字色常量跟随明暗
+        global TEXT, SUB
+        _c = theme_colors()
+        TEXT, SUB = _c["text"], _c["sub"]
 
         # 动态壁纸：开启动效时用低频定时器驱动重绘（25fps，够顺滑且省 CPU）
         self._wp_timer = QTimer(self)
         self._wp_timer.setInterval(40)
         self._wp_timer.timeout.connect(self.update)
         self._sync_wp_timer()
+
+        # 跟随系统颜色：系统深浅色变化时自动重刷（QStyleHints 信号 + 兜底轮询）
+        self._sys_dark = is_dark()
+        try:
+            from PySide6.QtGui import QGuiApplication
+            hints = QGuiApplication.instance().styleHints()
+            if hasattr(hints, "colorSchemeChanged"):
+                hints.colorSchemeChanged.connect(self._on_system_scheme)
+        except Exception:
+            pass
+        self._scheme_timer = QTimer(self)
+        self._scheme_timer.setInterval(1500)
+        self._scheme_timer.timeout.connect(self._on_system_scheme)
+        self._scheme_timer.start()
+
+    def _on_system_scheme(self, *args):
+        """系统配色变了，且当前是「跟随系统」模式时刷新界面"""
+        if str(THEME.get("mode") or "light") != "system":
+            return
+        now = system_is_dark()
+        if now != getattr(self, "_sys_dark", now):
+            self._sys_dark = now
+            self.apply_theme(save=False)
 
     def _sync_wp_timer(self):
         on = str(THEME.get("wp") or "off") in WP_KINDS[1:]
@@ -8154,8 +8789,8 @@ class MainWindow(QWidget):
             self._wp_timer.stop()
 
     def apply_theme(self, accent=None, bg=None, opacity=None, bg_image=None,
-                    wp=None, save=True):
-        """即时换肤：主题色 / 背景色 / 背景图片 / 动态壁纸 / 窗口透明度"""
+                    wp=None, mode=None, save=True):
+        """即时换肤：明暗 / 主题色 / 背景色 / 背景图片 / 动态壁纸 / 窗口透明度"""
         if accent:
             THEME["accent"] = accent
         if bg:
@@ -8164,9 +8799,21 @@ class MainWindow(QWidget):
             THEME["bg_image"] = bg_image
         if wp is not None and wp in WP_KINDS:
             THEME["wp"] = wp
+        if mode is not None and mode in ("light", "dark", "system"):
+            THEME["mode"] = mode
         if opacity is not None:
             THEME["opacity"] = max(0.55, min(1.0, float(opacity)))
+        dark = is_dark()
+        self._sys_dark = dark
+        # 内联样式大量用 f"color:{TEXT}"，让全局常量跟随明暗，新建控件直接正确
+        global TEXT, SUB
+        _c = theme_colors()
+        TEXT, SUB = _c["text"], _c["sub"]
         self.setStyleSheet(build_qss())
+        # 内联样式写死的颜色统一跟着明暗走
+        refresh_widget_styles(self, dark)
+        # 矢量图标是画出来的位图，QSS 管不到，切主题后要按新颜色重画
+        refresh_icons(self)
         self.setWindowOpacity(THEME["opacity"])
         for cb in self.findChildren(QComboBox):
             polish_combo(cb)
@@ -8180,6 +8827,7 @@ class MainWindow(QWidget):
             self.settings.setValue("theme/bg", THEME["bg"])
             self.settings.setValue("theme/bg_image", THEME.get("bg_image", ""))
             self.settings.setValue("theme/wp", THEME.get("wp", "off"))
+            self.settings.setValue("theme/mode", THEME.get("mode", "light"))
             self.settings.setValue("theme/opacity", THEME["opacity"])
 
     # ---------- 更新 ----------
@@ -8417,6 +9065,7 @@ class MainWindow(QWidget):
         for b, pg in zip(self.nav, self.nav_pages):
             b.setChecked(pg == hl)
         self.btn_account.setChecked(idx == 2)
+        self.btn_skin.setChecked(idx == 9)
         self.btn_settings.setChecked(idx == 3)
         if idx == 5 and hasattr(self, "versions_page"):
             self.versions_page.reload()
@@ -8435,6 +9084,8 @@ class MainWindow(QWidget):
             self.news_page.refresh()
         if idx == 8 and hasattr(self, "mods_page"):
             self.mods_page.refresh()
+        if idx == 9 and hasattr(self, "skin_page"):
+            self.skin_page.refresh()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -8488,6 +9139,10 @@ class MainWindow(QWidget):
         self.home.set_account(self.selected_account)
         # 加号只在没有任何账户时出现
         self.btn_plus.setVisible(not self.accounts)
+        if hasattr(self, "skin_page"):
+            self.skin_page.accounts = accounts
+            if self.stack.currentWidget() is self.skin_page:
+                self.skin_page.set_account(self.selected_account)
 
     def show_version_menu(self):
         menu = round_menu(self)
@@ -8588,6 +9243,27 @@ class MainWindow(QWidget):
         except RuntimeError:
             return False
 
+    def _hide_launch_ball(self):
+        """启动完成态展示完：球收起、状态归零，交回下载/服务器球"""
+        self.dl_ball.set_state("idle", 0, 0)
+        if not getattr(self, "_installing", False) and not (getattr(self, "_dl_server", None) or {}).get("running"):
+            self._sync_ball_visible(False)
+
+    def _ball_clicked(self):
+        """点胶囊：启动中就是「取消启动」，否则开/关下载任务浮层"""
+        if getattr(self.dl_ball, "_state", "") == "launch":
+            self.dl_ball.setEnabled(False)
+            self.dl_ball.setToolTip(tr("正在取消启动…"))
+            def _done():
+                self.dl_ball.setEnabled(True)
+            try:
+                Api.post("/api/launch/cancel", {}, timeout=8)
+            except Exception:
+                pass
+            QTimer.singleShot(600, _done)
+            return
+        self.toggle_dl_popup()
+
     def toggle_dl_popup(self):
         """点胶囊：开/关下载任务浮层"""
         if self.dl_popup.isVisible():
@@ -8610,6 +9286,35 @@ class MainWindow(QWidget):
                       "phase": "downloading", "installing": True}
         self._dl_tasks, self._dl_legacy = tasks, legacy
         self._installing = bool(active) or legacy is not None
+
+        # 启动进度球：优先级最高。收到 done 就显示 2 秒完成态，再交回下载/服务器球
+        launch = s.get("launch")
+        if launch:
+            lid = launch.get("id")
+            if launch.get("active"):
+                self._sync_ball_visible(True)
+                self.dl_ball.set_state("launch", int(launch.get("percent") or 0), 0)
+                self.dl_ball.setToolTip(
+                    f"{launch.get('step') or tr('启动中')} · "
+                    f"{int(launch.get('percent') or 0)}% · {tr('点击取消')}")
+                if self.dl_popup.isVisible():
+                    self.dl_popup.hide_animated()
+                self._launch_shown_id = lid
+                return
+            if lid != getattr(self, "_launch_done_id", None):
+                # 本轮刚结束：完成/取消态亮一下就收起
+                self._launch_done_id = lid
+                self._sync_ball_visible(True)
+                if launch.get("cancel"):
+                    self.dl_ball.set_state("error", 0, 0)
+                    self.dl_ball.setToolTip(launch.get("step") or tr("启动已取消"))
+                else:
+                    self.dl_ball.set_state("done", 100, 0)
+                    self.dl_ball.setToolTip(launch.get("step") or tr("游戏已启动"))
+                if self.dl_popup.isVisible():
+                    self.dl_popup.hide_animated()
+                QTimer.singleShot(2200, self._hide_launch_ball)
+                return
 
         # 开服信息：排到浮层最后，显示内存占用（java 进程 / 分配内存）
         srv = s.get("server") or {}
@@ -8665,43 +9370,25 @@ class MainWindow(QWidget):
             self.log_page.set_text("\n".join(logs))
             self._last_log_len = len(logs)
 
+        # 游戏进程异常退出 → 自动弹分析窗（只看最近这条，id 去重，一次崩溃只弹一次）
+        crash = s.get("game_crash")
+        if crash and crash.get("tail"):
+            cid = crash.get("id")
+            if cid != getattr(self, "_shown_crash_id", None):
+                self._shown_crash_id = cid
+                # 先叫后端清掉这条，弹窗期间/之后轮询都不会再看到它
+                try:
+                    Api.post("/api/game_crash/ack", {"id": cid}, timeout=5)
+                except Exception:
+                    pass
+                self.show_error_analysis(crash["tail"], context=tr("游戏崩溃"))
+
     # ---------- 报错自动分析 ----------
     def _start_crash_watch(self):
-        """游戏拉起来后盯一会儿 crash-reports：闪退也能拿到崩溃报告做分析"""
+        """崩溃检测由后端 game_crash 状态驱动，前端 on_state 自动弹窗。
+        去重标记按 id 比较，启动新版本时不清空——否则旧崩溃的 id 会被当成新事件再弹一次。"""
         self._launch_at = time.time()
-        self._crash_seen = ""
-        self._crash_left = 6
-        if not hasattr(self, "_crash_timer"):
-            self._crash_timer = QTimer(self)
-            self._crash_timer.setSingleShot(True)
-            self._crash_timer.timeout.connect(self._check_crash)
-        self._crash_timer.start(12000)
-
-    def _check_crash(self):
-        launch_at = getattr(self, "_launch_at", 0)
-
-        def done(d):
-            try:
-                if not d.get("ok") or not d.get("found"):
-                    return
-                if float(d.get("mtime", 0)) < launch_at - 5:
-                    return          # 是启动之前的旧崩溃报告，别拿出来吓人
-                name = d.get("name", "")
-                if name == getattr(self, "_crash_seen", ""):
-                    return
-                self._crash_seen = name
-                self._pending_analysis = (d.get("tail") or "", tr("游戏崩溃"))
-                self.toast.show_info(tr("游戏刚刚崩溃了"),
-                                     tr("点这条提示看原因分析和处理建议"), 8000)
-            except Exception:
-                pass
-
-        th = ApiThread("GET", "/api/crash_report", timeout=10)
-        th.done.connect(done)
-        th.start()
-        self._crash_left = getattr(self, "_crash_left", 1) - 1
-        if self._crash_left > 0:
-            self._crash_timer.start(12000)
+        # 不再重置 _shown_crash_id：后端每次启动会清 game_crash，也不会有旧记录残留
 
     def _toast_clicked(self):
         """点失败提示 → 直接看错误分析；有待看的服务器报错 → 看那个；否则跳日志页"""

@@ -9,7 +9,16 @@ _bak/
 *.exe
 *.spec.bak
 icon.iconset/
+icon.icns
+
+# 生成物（build_win.ps1 / build_mac.command 会从 assets/icon-glyph.png 重建）
 icon.png
+
+# 虚拟环境
+.venv/
+.venv-mac/
+venv/
+
 # 本机临时截图 / 脚本
 _shot_*.*
 _tmp_*.*

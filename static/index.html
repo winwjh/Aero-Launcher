@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MC Launcher</title>
+<style>
+  :root {
+    --bg: #eef1f4;
+    --card: #ffffff;
+    --border: #e3e7ec;
+    --text: #333a41;
+    --muted: #9aa5ad;
+    --accent: #3eaa50;
+    --accent-dark: #2f8f3f;
+    --accent-light: #e3f4e6;
+    --red: #d84a3a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text);
+    height: 100vh; overflow: hidden; display: flex; flex-direction: column;
+    user-select: none;
+  }
+
+  /* ===== 标题栏 ===== */
+  #titlebar {
+    height: 44px; background: var(--card); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; padding: 0 14px; gap: 10px; flex-shrink: 0;
+  }
+  #titlebar .logo { color: var(--accent); font-size: 15px; font-weight: bold; }
+  #titlebar .t { font-size: 14px; font-weight: bold; }
+  #titlebar .sub { color: var(--muted); font-size: 12px; }
+  #titlebar .spacer { flex: 1; }
+  .winbtn {
+    background: transparent; border: none; color: #6a737b; font-size: 13px;
+    border-radius: 6px; padding: 4px 12px; cursor: pointer;
+  }
+  .winbtn:hover { background: #e8ecef; }
+  .winbtn.close:hover { background: #e05252; color: #fff; }
+
+  /* ===== 布局 ===== */
+  #body { flex: 1; display: flex; min-height: 0; }
+  #sidebar {
+    width: 190px; background: var(--card); border-right: 1px solid var(--border);
+    padding: 14px 0 12px; display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  #sidebar .brand {
+    color: var(--accent-dark); font-size: 16px; font-weight: bold;
+    padding: 6px 20px 16px;
+  }
+  .nav {
+    background: transparent; border: none; text-align: left; cursor: pointer;
+    color: #55606a; font-size: 14px; border-radius: 10px;
+    padding: 11px 18px; margin: 3px 10px; font-family: inherit;
+  }
+  .nav:hover { background: #f0f3f6; }
+  .nav.active { background: var(--accent-light); color: var(--accent-dark); font-weight: bold; }
+  #sidefoot { margin-top: auto; text-align: center; color: var(--muted); font-size: 11px; line-height: 1.7; }
+
+  #main { flex: 1; overflow-y: auto; padding: 20px 24px; }
+  #main::-webkit-scrollbar { width: 9px; }
+  #main::-webkit-scrollbar-thumb { background: #c7cfd6; border-radius: 5px; }
+  .page { display: none; max-width: 860px; margin: 0 auto; }
+  .page.active { display: block; }
+
+  /* ===== 卡片 ===== */
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 22px 26px; margin-bottom: 14px;
+  }
+  .cardtitle { font-size: 15px; font-weight: bold; margin-bottom: 14px; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .status { color: #55606a; font-size: 13px; }
+
+  /* 横幅 */
+  #banner {
+    border-radius: 14px; padding: 26px 30px; margin-bottom: 14px;
+    background: linear-gradient(120deg, #2f9e44 0%, #40b355 55%, #6fcf7c 100%);
+    color: #fff;
+  }
+  #banner h1 { font-size: 30px; letter-spacing: 2px; margin-bottom: 6px; }
+  #banner p { color: rgba(255,255,255,.88); font-size: 13px; }
+
+  /* 表单 */
+  .row { display: flex; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+  .field { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 130px; }
+  select, input[type=text] {
+    background: #f7f9fa; border: 1px solid #dfe4e9; border-radius: 9px;
+    padding: 9px 12px; font-size: 13px; color: var(--text); outline: none;
+    font-family: inherit; min-width: 0;
+  }
+  select:focus, input:focus { border-color: var(--accent); }
+
+  button { font-family: inherit; cursor: pointer; }
+  .biglaunch {
+    width: 100%; background: var(--accent); color: #fff; border: none;
+    border-radius: 12px; padding: 15px; font-size: 18px; font-weight: bold;
+    margin-top: 4px; transition: background .15s;
+  }
+  .biglaunch:hover { background: #4cbd60; }
+  .biglaunch:disabled { background: #a9d6b0; cursor: not-allowed; }
+  .accentbtn {
+    background: var(--accent); color: #fff; border: none; border-radius: 10px;
+    padding: 9px 20px; font-size: 13px; font-weight: bold;
+  }
+  .accentbtn:hover { background: #4cbd60; }
+  .graybtn {
+    background: #f0f3f6; color: #55606a; border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 18px; font-size: 13px;
+  }
+  .graybtn:hover { background: #e6eaee; }
+  .redbtn {
+    background: #fbe9e7; color: var(--red); border: 1px solid #f3cfc9;
+    border-radius: 10px; padding: 9px 18px; font-size: 13px;
+  }
+  .redbtn:hover { background: #f7d9d4; }
+  .redbtn:disabled, .graybtn:disabled { opacity: .5; cursor: not-allowed; }
+
+  /* 版本列表 */
+  #verlist {
+    background: #f9fbfc; border: 1px solid var(--border); border-radius: 12px;
+    height: 380px; overflow-y: auto; padding: 5px;
+  }
+  #verlist::-webkit-scrollbar { width: 9px; }
+  #verlist::-webkit-scrollbar-thumb { background: #c7cfd6; border-radius: 5px; }
+  .ver {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 10px 12px; border-radius: 8px; margin: 2px; cursor: pointer; font-size: 13px;
+  }
+  .ver:hover { background: #eef4ef; }
+  .ver .id { font-weight: bold; }
+  .tag {
+    font-size: 11px; padding: 2px 9px; border-radius: 10px; margin-left: 8px;
+  }
+  .tag.release { background: #e3f4e6; color: #2f8f3f; }
+  .tag.snapshot { background: #fdf3d7; color: #a8842a; }
+  .tag.old { background: #eceff3; color: #6a737b; }
+  .ver .time { color: var(--muted); font-size: 11px; }
+  .empty { color: var(--muted); text-align: center; padding: 60px 0; font-size: 13px; }
+
+  /* 进度条 */
+  #barwrap {
+    height: 14px; background: #e6eaee; border-radius: 8px; overflow: hidden;
+    margin: 14px 0 8px;
+  }
+  #bar {
+    height: 100%; width: 0%; border-radius: 8px; transition: width .3s;
+    background: repeating-linear-gradient(45deg, var(--accent) 0 12px, #57c266 12px 24px);
+    background-size: 34px 34px; animation: move 1s linear infinite;
+  }
+  @keyframes move { to { background-position: 34px 0; } }
+
+  /* 日志 */
+  #console {
+    background: #20262c; color: #b8d8b8; border-radius: 12px;
+    font-family: Consolas, monospace; font-size: 12px;
+    padding: 14px; height: 460px; overflow-y: auto;
+    white-space: pre-wrap; word-break: break-all; user-select: text;
+  }
+
+  #toast {
+    position: fixed; top: 56px; left: 50%; transform: translateX(-50%);
+    background: #fff; border: 1px solid var(--accent); color: var(--accent-dark);
+    padding: 10px 22px; border-radius: 10px; font-size: 13px; font-weight: bold;
+    display: none; z-index: 99; box-shadow: 0 6px 20px rgba(0,0,0,.12);
+  }
+</style>
+</head>
+<body>
+
+<div id="titlebar">
+  <span class="logo">◆</span>
+  <span class="t">MC Launcher</span>
+  <span class="sub">· 像 PCL2 一样好用</span>
+  <span class="spacer"></span>
+  <button class="winbtn" onclick="fetch('/api/open_folder',{method:'POST'})">目录</button>
+  <button class="winbtn" onclick="quitApp()">—</button>
+  <button class="winbtn close" onclick="quitApp()">✕</button>
+</div>
+
+<div id="body">
+  <div id="sidebar">
+    <div class="brand">⛏ MC Launcher</div>
+    <button class="nav active" data-page="home" onclick="go('home')">🏠  主页</button>
+    <button class="nav" data-page="dl" onclick="go('dl')">⬇  下载游戏</button>
+    <button class="nav" data-page="loader" onclick="go('loader')">🧩  加载器</button>
+    <button class="nav" data-page="log" onclick="go('log')">📜  运行日志</button>
+    <div id="sidefoot">离线模式 · v1.2<br>游戏目录: .minecraft</div>
+  </div>
+
+  <div id="main">
+    <!-- ===== 主页 ===== -->
+    <div class="page active" id="page-home">
+      <div id="banner">
+        <h1>MINECRAFT</h1>
+        <p>下载、安装、启动 —— 全部一键完成</p>
+      </div>
+      <div class="card">
+        <div class="cardtitle">开始游戏</div>
+        <div class="row">
+          <div class="field" style="flex:2"><span class="hint">玩家名</span>
+            <input type="text" id="username" value="Steve" maxlength="16"></div>
+          <div class="field"><span class="hint">版本</span>
+            <select id="installedVer"></select></div>
+          <div class="field"><span class="hint">内存</span>
+            <select id="ram">
+              <option value="1024">1 GB</option>
+              <option value="2048" selected>2 GB</option>
+              <option value="4096">4 GB</option>
+              <option value="8192">8 GB</option>
+            </select></div>
+        </div>
+        <button class="biglaunch" onclick="launchGame()">▶  启动游戏</button>
+        <div class="status" id="launchstatus" style="margin-top:10px">待机中</div>
+      </div>
+      <div class="card">
+        <div class="hint">💡 没有版本？去左侧「下载游戏」双击版本即可下载，国内网络建议用 BMCLAPI 镜像。1.20.5+ 需要 Java 21，1.17~1.20.4 需要 Java 17。</div>
+      </div>
+    </div>
+
+    <!-- ===== 下载页 ===== -->
+    <div class="page" id="page-dl">
+      <div class="card">
+        <div class="cardtitle">下载游戏</div>
+        <div class="row">
+          <div class="field"><span class="hint">下载源</span>
+            <select id="mirror" onchange="loadVersions()">
+              <option value="bmclapi">BMCLAPI 国内镜像（推荐）</option>
+              <option value="official">Mojang 官方源</option>
+            </select></div>
+          <div class="field"><span class="hint">类型</span>
+            <select id="typeFilter" onchange="renderVersions()">
+              <option value="release" selected>正式版</option>
+              <option value="">全部版本</option>
+              <option value="snapshot">快照版</option>
+              <option value="old">远古版本</option>
+            </select></div>
+          <div class="field"><span class="hint">搜索</span>
+            <input type="text" id="search" placeholder="如 1.20" oninput="renderVersions()"></div>
+          <div class="field" style="flex:0"><span class="hint">&nbsp;</span>
+            <button class="graybtn" onclick="loadVersions()">⟳ 刷新</button></div>
+        </div>
+        <div id="verlist"><div class="empty">正在加载版本列表…</div></div>
+        <div id="barwrap"><div id="bar"></div></div>
+        <div class="row" style="margin-bottom:0; align-items:center">
+          <span class="status" id="status" style="flex:1">双击版本开始下载</span>
+          <button class="redbtn" id="cancelBtn" onclick="cancelInstall()" disabled>取消下载</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== 加载器页 ===== -->
+    <div class="page" id="page-loader">
+      <div class="card">
+        <div class="cardtitle">模组加载器安装</div>
+        <div class="row">
+          <div class="field"><span class="hint">我的世界版本（需先安装原版，未装会自动先装原版）</span>
+            <select id="loaderMc" onchange="loadLoaderOptions()"></select></div>
+          <div class="field" style="flex:0"><span class="hint">&nbsp;</span>
+            <button class="graybtn" onclick="refreshLoaderMc()">⟳ 刷新版本</button></div>
+        </div>
+        <div class="row" id="loaderTabs">
+          <button class="graybtn ltab active" data-l="forge" onclick="pickLoader('forge')">Forge</button>
+          <button class="graybtn ltab" data-l="neoforge" onclick="pickLoader('neoforge')">NeoForge</button>
+          <button class="graybtn ltab" data-l="fabric" onclick="pickLoader('fabric')">Fabric</button>
+          <button class="graybtn ltab" data-l="optifine" onclick="pickLoader('optifine')">OptiFine</button>
+        </div>
+        <div id="loaderList"><div class="empty">选择版本后自动加载可用列表</div></div>
+        <div id="loaderBarwrap" style="height:14px;background:#e6eaee;border-radius:8px;overflow:hidden;margin:14px 0 8px">
+          <div id="loaderBar" style="height:100%;width:0%;border-radius:8px;transition:width .3s;background:repeating-linear-gradient(45deg,var(--accent) 0 12px,#57c266 12px 24px);background-size:34px 34px;animation:move 1s linear infinite"></div>
+        </div>
+        <div class="row" style="margin-bottom:0;align-items:center">
+          <span class="status" id="loaderStatus" style="flex:1">支持 Forge / NeoForge / Fabric / OptiFine</span>
+          <button class="accentbtn" id="loaderInstallBtn" onclick="installLoader()" disabled>安装选中项</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="hint">💡 Forge/NeoForge 通过官方安装器静默安装，需要联网下载依赖库，耐心等待。OptiFine 与 Fabric 秒装。安装完成后在主页版本下拉框中选择对应版本启动。</div>
+      </div>
+    </div>
+
+    <!-- ===== 日志页 ===== -->
+    <div class="page" id="page-log">
+      <div class="card">
+        <div class="cardtitle">运行日志</div>
+        <div id="console"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+let allVersions = [];
+let lastLogLen = 0;
+
+function go(p) {
+  document.querySelectorAll('.page').forEach(e => e.classList.remove('active'));
+  document.getElementById('page-' + p).classList.add('active');
+  document.querySelectorAll('.nav').forEach(e =>
+    e.classList.toggle('active', e.dataset.page === p));
+}
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.style.display = 'block';
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.style.display = 'none', 2600);
+}
+
+function quitApp() {
+  if (!confirm('确定退出启动器吗？（正在运行的游戏不受影响）')) return;
+  fetch('/api/quit', {method: 'POST'});
+  document.getElementById('status').textContent = '启动器已退出，可关闭本页面';
+}
+
+/* ---------- 版本 ---------- */
+async function loadVersions() {
+  document.getElementById('verlist').innerHTML = '<div class="empty">正在加载版本列表…</div>';
+  try {
+    const r = await fetch('/api/versions?mirror=' + document.getElementById('mirror').value);
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error);
+    allVersions = d.versions;
+    renderVersions();
+  } catch (e) {
+    document.getElementById('verlist').innerHTML = '<div class="empty">✘ 版本列表加载失败：' + e.message + '</div>';
+  }
+}
+
+function renderVersions() {
+  const tf = document.getElementById('typeFilter').value;
+  const q = document.getElementById('search').value.trim().toLowerCase();
+  let list = allVersions;
+  if (tf === 'release') list = list.filter(v => v.type === 'release');
+  else if (tf === 'snapshot') list = list.filter(v => v.type === 'snapshot');
+  else if (tf === 'old') list = list.filter(v => ['old_alpha','old_beta'].includes(v.type));
+  if (q) list = list.filter(v => v.id.toLowerCase().includes(q));
+  const el = document.getElementById('verlist');
+  if (!list.length) { el.innerHTML = '<div class="empty">没有匹配的版本</div>'; return; }
+  el.innerHTML = list.map(v => {
+    const cls = v.type === 'release' ? 'release' : (v.type === 'snapshot' ? 'snapshot' : 'old');
+    const tag = v.type === 'release' ? '正式版' : (v.type === 'snapshot' ? '快照' : (v.type === 'old_alpha' ? '远古α' : v.type === 'old_beta' ? '远古β' : v.type));
+    return `<div class="ver" onclick='pick(${JSON.stringify(JSON.stringify(v))})'>
+      <span><span class="id">${v.id}</span><span class="tag ${cls}">${tag}</span></span>
+      <span class="time">${v.releaseTime}</span></div>`;
+  }).join('');
+}
+
+async function pick(vJsonStr) {
+  const v = JSON.parse(vJsonStr);
+  const r = await fetch('/api/install', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ version: v.id, url: v.url, mirror: document.getElementById('mirror').value })
+  });
+  const d = await r.json();
+  if (!d.ok) toast(d.error); else toast('开始下载 ' + v.id);
+  go('dl');
+}
+
+async function cancelInstall() { await fetch('/api/cancel', {method: 'POST'}); }
+
+/* ---------- 启动 ---------- */
+async function launchGame() {
+  const ver = document.getElementById('installedVer').value;
+  if (!ver || ver.includes('暂无')) { toast('请先在「下载游戏」下载一个版本'); return; }
+  const r = await fetch('/api/launch', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      version: ver,
+      username: document.getElementById('username').value,
+      ram: parseInt(document.getElementById('ram').value),
+      java: ''
+    })
+  });
+  const d = await r.json();
+  if (!d.ok) toast(d.error);
+  else document.getElementById('launchstatus').textContent = '正在启动 ' + ver + '…';
+}
+
+async function refreshInstalled() {
+  const r = await fetch('/api/installed');
+  const d = await r.json();
+  const sel = document.getElementById('installedVer');
+  const old = sel.value;
+  sel.innerHTML = d.versions.length
+    ? d.versions.map(v => `<option>${v}</option>`).join('')
+    : '<option value="">（暂无版本，请先下载）</option>';
+  if (old && d.versions.includes(old)) sel.value = old;
+}
+
+/* ---------- 加载器 ---------- */
+let loaderOptions = null;
+let curLoader = 'forge';
+let curLoaderPick = null;
+
+function refreshLoaderMc() {
+  const sel = document.getElementById('loaderMc');
+  fetch('/api/installed').then(r => r.json()).then(d => {
+    const vanillas = d.versions.filter(v => !/fabric|forge|neoforge|optifine/i.test(v));
+    sel.innerHTML = vanillas.length
+      ? vanillas.map(v => `<option>${v}</option>`).join('')
+      : '<option value="">（暂无原版，请先去下载游戏页安装）</option>';
+    loaderOptions = null;
+    document.getElementById('loaderList').innerHTML = '<div class="empty">选择版本后自动加载可用列表</div>';
+    document.getElementById('loaderInstallBtn').disabled = true;
+  });
+}
+
+function pickLoader(t) {
+  curLoader = t;
+  document.querySelectorAll('.ltab').forEach(b =>
+    b.classList.toggle('active', b.dataset.l === t));
+  curLoaderPick = null;
+  document.getElementById('loaderInstallBtn').disabled = true;
+  renderLoaderList();
+}
+
+async function loadLoaderOptions() {
+  const mc = document.getElementById('loaderMc').value;
+  const listEl = document.getElementById('loaderList');
+  if (!mc || mc.includes('暂无')) {
+    listEl.innerHTML = '<div class="empty">请先安装一个原版版本</div>';
+    return;
+  }
+  listEl.innerHTML = '<div class="empty">正在获取加载器列表…</div>';
+  try {
+    const r = await fetch('/api/loaders?mc=' + encodeURIComponent(mc));
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error);
+    loaderOptions = d;
+    if (d.errors && Object.keys(d.errors).length)
+      toast('部分源获取失败: ' + Object.keys(d.errors).join('/'));
+  } catch (e) {
+    loaderOptions = null;
+    listEl.innerHTML = '<div class="empty">✘ 加载器列表获取失败：' + e.message + '</div>';
+    return;
+  }
+  renderLoaderList();
+}
+
+function renderLoaderList() {
+  const listEl = document.getElementById('loaderList');
+  if (!loaderOptions) { loadLoaderOptions(); return; }
+  const items = loaderOptions[curLoader] || [];
+  if (!items.length) {
+    listEl.innerHTML = '<div class="empty">该版本暂无 ' + curLoader.toUpperCase() + ' 可用（旧版本可能不支持）</div>';
+    return;
+  }
+  listEl.innerHTML = items.map(it => {
+    const val = typeof it === 'string' ? it : it.name;
+    const tag = (typeof it === 'object' && it.tag) ? `<span class="tag release">${it.tag}</span>` : '';
+    return `<div class="ver ${curLoaderPick === val ? 'active2' : ''}" style="${curLoaderPick === val ? 'background:var(--accent-light)' : ''}" onclick="chooseLoader('${val.replace(/'/g, '')}')">
+      <span><span class="id">${curLoader.toUpperCase()} ${val}</span>${tag}</span><span class="time">点击选中</span></div>`;
+  }).join('');
+}
+
+function chooseLoader(val) {
+  curLoaderPick = val;
+  renderLoaderList();
+  document.getElementById('loaderInstallBtn').disabled = false;
+}
+
+async function installLoader() {
+  const mc = document.getElementById('loaderMc').value;
+  if (!curLoaderPick || !mc) { toast('请先选中一个加载器版本'); return; }
+  const r = await fetch('/api/install_loader', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ type: curLoader, mc: mc, ver: curLoaderPick })
+  });
+  const d = await r.json();
+  if (!d.ok) toast(d.error);
+  else { toast('开始安装 ' + curLoader + ' ' + curLoaderPick); go('log'); }
+}
+
+/* ---------- 轮询状态 ---------- */
+async function pollState() {
+  try {
+    const r = await fetch('/api/state');
+    const s = await r.json();
+    document.getElementById('bar').style.width = (s.percent || 0) + '%';
+    document.getElementById('status').textContent =
+      (s.message || '待机中') + (s.total_files ? `  (${s.done_files}/${s.total_files})` : '');
+    document.getElementById('cancelBtn').disabled = !s.installing;
+    if (s.log.length !== lastLogLen) {
+      const c = document.getElementById('console');
+      c.textContent = s.log.join('\n');
+      c.scrollTop = c.scrollHeight;
+      lastLogLen = s.log.length;
+      refreshInstalled();
+      refreshLoaderMc();
+    }
+    document.getElementById('loaderBar').style.width = (s.percent || 0) + '%';
+    if (s.installing) document.getElementById('loaderStatus').textContent = s.message || '';
+    else if ((s.phase === 'done' || s.phase === 'error') && s.message)
+      document.getElementById('loaderStatus').textContent = s.message;
+  } catch (e) {}
+}
+
+/* ---------- 初始化 ---------- */
+loadVersions();
+refreshInstalled();
+refreshLoaderMc();
+fetch('/api/java').then(r => r.json()).then(d => {
+  document.getElementById('launchstatus').textContent = d.found
+    ? `✔ 已检测到 Java ${d.version}，可以启动游戏`
+    : '✘ 未检测到 Java！请先安装 Java（新版 MC 需要 17/21）';
+});
+setInterval(pollState, 600);
+</script>
+</body>
+</html>

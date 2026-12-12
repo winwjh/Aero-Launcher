@@ -1,14 +1,25 @@
 ﻿# ============================================================
 #  Aero Launcher Windows 打包脚本
 #  用法：powershell -ExecutionPolicy Bypass -File build_win.ps1
-#  作用：PyInstaller 打包（带图标）-> 复制到根目录 / 发布版 / update-server\dl\AeroLauncher-<版本>.exe
+#        指定解释器：-Python "C:\path\to\python.exe"
+#  作用：PyInstaller 打包（带图标）-> 复制到根目录；若同级存在
+#        update-server\dl 与 AeroLauncher-发布版 也一并更新
 #  版本号直接读 mc_desktop.py 里的 APP_VERSION，避免手工填错
 # ============================================================
 param(
-    [string]$Python = "C:/Users/Administrator/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
+    [string]$Python = ""
 )
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+
+# 没指定解释器时按顺序找：项目内 venv -> PATH 里的 python
+if (-not $Python) {
+    foreach ($cand in @("$PSScriptRoot\.venv\Scripts\python.exe", "$PSScriptRoot\venv\Scripts\python.exe")) {
+        if (Test-Path $cand) { $Python = $cand; break }
+    }
+    if (-not $Python) { $Python = "python" }
+}
+Write-Output "==> Python: $Python"
 
 $m = Select-String -Path "mc_desktop.py" -Pattern '^APP_VERSION = "([^"]+)"'
 if (-not $m) { throw "没找到 APP_VERSION" }
@@ -25,15 +36,22 @@ if ($LASTEXITCODE -ne 0) { throw "生成图标失败" }
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败" }
 
 Copy-Item -Force "dist\AeroLauncher.exe" ".\AeroLauncher.exe"
-Copy-Item -Force "dist\AeroLauncher.exe" "..\update-server\dl\AeroLauncher-$ver.exe"
-Write-Output "==> 已复制到 dl\AeroLauncher-$ver.exe"
 
-# 发布版目录里的 exe 可能正在运行，占用时只提示不中断
-try {
-    Copy-Item -Force "dist\AeroLauncher.exe" "..\AeroLauncher-发布版\AeroLauncher.exe"
-    Write-Output "==> 已更新发布版目录"
-} catch {
-    Write-Warning "发布版目录 exe 正在运行，未覆盖（发布时用 -ExePath dist\AeroLauncher.exe）"
+# 发布目录是可选的，开源仓库里通常没有这两层
+$dlDir = "..\update-server\dl"
+if (Test-Path $dlDir) {
+    Copy-Item -Force "dist\AeroLauncher.exe" "$dlDir\AeroLauncher-$ver.exe"
+    Write-Output "==> 已复制到 update-server\dl\AeroLauncher-$ver.exe"
+}
+$pubDir = "..\AeroLauncher-发布版"
+if (Test-Path $pubDir) {
+    # 发布版里的 exe 可能正在运行，占用时只提示不中断
+    try {
+        Copy-Item -Force "dist\AeroLauncher.exe" "$pubDir\AeroLauncher.exe"
+        Write-Output "==> 已更新发布版目录"
+    } catch {
+        Write-Warning "发布版目录 exe 正在运行，未覆盖"
+    }
 }
 
 $hash = (Get-FileHash "dist\AeroLauncher.exe" -Algorithm SHA256).Hash.ToLower()
