@@ -1029,7 +1029,7 @@ VERSION_LIST_TTL = 6 * 3600   # 清单缓存 6 小时：官方清单一天才更
 
 
 def get_version_list(mirror):
-    """版本清单，带本地缓存。缓存有效期内直接用；网络失败时回退过期缓存兜底。"""
+    """版本清单，带本地缓存。缓存有效期内直接用；网络失败时换源重试，全挂了再回退过期缓存。"""
     cache = os.path.join(LAUNCHER_DIR, "version_manifest_%s.json" % mirror)
 
     def _read_cache():
@@ -1041,12 +1041,24 @@ def get_version_list(mirror):
             return _read_cache()
     except Exception:
         pass
-    try:
-        data = fetch_json(MIRRORS[mirror]["manifest"], mirror)
-    except Exception:
+
+    # BMCLAPI 主域会 302 到随机节点，某个节点挂了就会 "下载失败"。
+    # 所以失败后必须换到另一个源（尤其 official），不能只在同一个源上重试。
+    order = [mirror] + [m for m in ("bmclapi", "official") if m != mirror and m in MIRRORS]
+    data = None
+    last = None
+    for src in order:
+        try:
+            data = http_get(MIRRORS[src]["manifest"], src, timeout=12, retries=1).json()
+            log(f"{tr('版本清单来自 ')}{MIRRORS[src]['name']}")
+            break
+        except Exception as e:
+            last = e
+            log(f"{tr('版本清单源不可用(')}{MIRRORS[src]['name']}): {e}")
+    if data is None:
         if os.path.isfile(cache):
             return _read_cache()
-        raise
+        raise RuntimeError(tr("所有版本源都连不上，检查网络后重试")) from last
     out = []
     for v in data.get("versions", []):
         out.append({

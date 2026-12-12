@@ -2,6 +2,9 @@
 """English translations for Aero Launcher UI. Key = 简体中文原文（运行时解码后的字符串）。"""
 
 EN = {
+    "版本清单来自 ": "Version list from ",
+    "版本清单源不可用(": "Version list source unavailable (",
+    "所有版本源都连不上，检查网络后重试": "No version source is reachable. Check your connection and retry",
     # ---------- 通用 / 更新 ----------
     " 桌面版已启动，游戏目录: ": " Desktop edition started. Game folder: ",
     "SHA256 校验失败，下载文件不完整或被篡改": "SHA256 check failed: the download is incomplete or was tampered with",

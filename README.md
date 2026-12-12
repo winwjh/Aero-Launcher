@@ -2,7 +2,7 @@
 
 Aero Launcher 桌面版的完整源代码：一个用 **PySide6（Qt Widgets）+ Flask + PyInstaller** 做的 Minecraft Java 版启动器，界面为纯 Qt 原生绘制，无 WebView。
 
-当前版本 **4.0.2**，与官网发布一致。
+当前版本 **4.0.3**，与官网发布一致。
 
 > 对应的安卓版源码在 [aero-launcher-mobile](../aero-launcher-mobile)。
 
