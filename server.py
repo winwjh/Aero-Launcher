@@ -2756,6 +2756,19 @@ def launch_thread(vid, username, ram_mb, java_override, account=None):
         if launch_cancelled():
             raise Cancelled()
 
+        # 启动前扫一遍 Mod 依赖 / 冲突：只记录不拦截，检测到问题不阻止游戏启动
+        try:
+            chk = analyze_mod_deps(vid, quiet=True)
+            if chk.get("count"):
+                chk["id"] = time.time()
+                with _state_lock:
+                    _state["mod_check"] = chk
+                record_event("mod_check",
+                             f"{vid}: {chk['count']} 个问题（致命 {chk['fatal']}）")
+                log(f"{tr('Mod 检查发现 ')}{chk['count']}{tr(' 个问题，详情见模组管理页')}")
+        except Exception:
+            pass
+
         need_major = required_java_major(vjson)
         log(f"{tr('Java 需求: ')}{vid}{tr(' 需要 Java ')}{need_major}")
 
@@ -4979,24 +4992,123 @@ def _sha1_of(path):
     return h.hexdigest()
 
 
+# 依赖检测：这些 id 由加载器 / 游戏本身提供，不在 mods 文件夹里，不算缺失
+_BUILTIN_MOD_IDS = {
+    "minecraft", "java", "forge", "fml", "minecraftforge", "forge-loader",
+    "fabric", "fabricloader", "fabric-loader", "quilt", "quilt_loader", "quilt-loader",
+    "neoforge", "neo", "neoforge-loader", "caffeine", "mcp", "client", "server",
+    "javafmllanguage", "lowcodefml", "mclanguage", "forgejava",
+}
+# 版本约束解析出来的数字；解析不了就不判断版本，避免误报
+def _ver_tuple(v):
+    nums = re.findall(r"\d+", str(v or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else None
+
+
+def _version_ok(installed, constraint):
+    """宽松地判断版本是否满足约束；无法可靠解析时返回 True（宁可漏报，不误报）"""
+    c = (constraint or "").strip()
+    if not c or c == "*":
+        return True
+    iv = _ver_tuple(installed)
+    if iv is None:
+        return True
+    m = re.match(r"^(>=|<=|>|<|=)?\s*(.+)", c)
+    if not m:
+        return True
+    op, target = m.group(1) or ">=", m.group(2).strip()
+    tv = _ver_tuple(target)
+    if tv is None:
+        return True
+    if op == ">=":
+        return iv >= tv
+    if op == ">":
+        return iv > tv
+    if op == "<=":
+        return iv <= tv
+    if op == "<":
+        return iv < tv
+    if op == "=":
+        return iv == tv
+    return iv >= tv
+
+
+def _dep_entry(mid, versions="", reason="", optional=False):
+    return {"id": str(mid or ""), "versions": str(versions or ""),
+            "reason": str(reason or ""), "optional": bool(optional)}
+
+
+def _deps_from_obj(obj, hard=True):
+    """把 fabric depends/conflicts 那种 {id: 约束或 {versions,reason}} 转成列表"""
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, dict):
+                out.append(_dep_entry(k, v.get("versions", ""), v.get("reason", ""), not hard))
+            else:
+                out.append(_dep_entry(k, v, "", not hard))
+    elif isinstance(obj, list):
+        for it in obj:
+            if isinstance(it, dict):
+                out.append(_dep_entry(it.get("id", ""), it.get("versions", ""),
+                                      it.get("reason", ""), it.get("optional", not hard)))
+            elif isinstance(it, str):
+                out.append(_dep_entry(it, "", "", not hard))
+    return out
+
+
+def _deps_from_toml(txt, modid_filter=None):
+    """解析 mods.toml 里的 [[dependencies.<owner>]] 块，返回硬依赖 + 冲突列表"""
+    hard, breaks = [], []
+    for m in re.finditer(r"\[\[dependencies\.([^\]]+)\]\](.*?)(?=\n\s*\[\[|\n\s*\[|\Z)", txt, re.S):
+        owner, block = m.group(1).strip(), m.group(2)
+        if modid_filter and owner.lower() != modid_filter.lower():
+            continue
+        did = re.search(r'\bmodId\s*=\s*"([^"]+)"', block)
+        vr = re.search(r'\bversionRange\s*=\s*"([^"]*)"', block)
+        mand = re.search(r"\bmandatory\s*=\s*(true|false)", block)
+        typ = re.search(r'\btype\s*=\s*"([^"]*)"', block)
+        reason = re.search(r'\breason\s*=\s*"([^"]*)"', block)
+        if not did:
+            continue
+        e = _dep_entry(did.group(1), vr.group(1) if vr else "",
+                       reason.group(1) if reason else "")
+        mandatory = (mand.group(1) == "true") if mand else True
+        if (typ and typ.group(1).lower() == "incompatible"):
+            breaks.append(e)
+        elif mandatory:
+            hard.append(e)
+    return hard, breaks
+
+
 def _read_mod_meta(path):
-    """从 jar 里解析 Mod 元数据：modId / 名称 / 版本 / 加载器"""
-    out = {"id": "", "name": os.path.basename(path)[:-4], "version": "", "loader": ""}
+    """从 jar 里解析 Mod 元数据：id / 名称 / 版本 / 加载器 / 依赖 / 冲突 / provides"""
+    out = {"id": "", "name": os.path.basename(path)[:-4], "version": "", "loader": "",
+           "depends": [], "breaks": [], "provides": []}
     try:
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
             if "fabric.mod.json" in names:
                 d = json.loads(z.read("fabric.mod.json").decode("utf-8", "replace"))
                 out.update(id=d.get("id", ""), name=d.get("name") or d.get("id") or out["name"],
-                           version=str(d.get("version", "")), loader="fabric")
+                           version=str(d.get("version", "")), loader="fabric",
+                           depends=_deps_from_obj(d.get("depends"), True),
+                           breaks=_deps_from_obj(d.get("breaks"), True)
+                                  + _deps_from_obj(d.get("conflicts"), True),
+                           provides=[str(x) for x in (d.get("provides") or [])])
                 return out
             if "quilt.mod.json" in names:
                 d = json.loads(z.read("quilt.mod.json").decode("utf-8", "replace"))
                 q = (d.get("loader") or {}).get("metadata") or {}
                 qv = q.get("version") or {}
                 v = qv.get("version", "") if isinstance(qv, dict) else str(qv)
+                ld = (d.get("quilt_loader") or {})
                 out.update(id=q.get("id", ""), name=q.get("name") or q.get("id") or out["name"],
-                           version=str(v), loader="quilt")
+                           version=str(v), loader="quilt",
+                           depends=_deps_from_obj(ld.get("depends") or q.get("depends"), True),
+                           breaks=_deps_from_obj(ld.get("breaks") or q.get("breaks"), True),
+                           provides=[x.get("id", "") if isinstance(x, dict) else str(x)
+                                     for x in (ld.get("provides") or q.get("provides") or [])])
                 return out
             for cand, ld in (("META-INF/neoforge.mods.toml", "neoforge"),
                              ("META-INF/mods.toml", "forge")):
@@ -5008,17 +5120,21 @@ def _read_mod_meta(path):
                     v = ver.group(1) if ver else ""
                     if "$" in v:          # ${file.jarVersion} 之类，取不到真版本
                         v = ""
-                    out.update(id=mid.group(1) if mid else "",
+                    main_id = mid.group(1) if mid else ""
+                    hard, breaks = _deps_from_toml(txt, main_id)
+                    out.update(id=main_id,
                                name=(disp.group(1) if disp and disp.group(1) else out["name"]),
-                               version=v, loader=ld)
+                               version=v, loader=ld, depends=hard, breaks=breaks)
                     return out
             if "mcmod.info" in names:
                 d = json.loads(z.read("mcmod.info").decode("utf-8", "replace"))
                 ml = d if isinstance(d, list) else d.get("modlist") or d.get("mods") or []
                 if ml and isinstance(ml[0], dict):
                     m0 = ml[0]
-                    out.update(id=m0.get("modid", ""), name=m0.get("name") or m0.get("modid") or out["name"],
-                               version=str(m0.get("version", "")), loader="forge")
+                    deps = [_dep_entry(x) for x in (m0.get("requiredMods") or [])]
+                    out.update(id=m0.get("modid", ""),
+                               name=m0.get("name") or m0.get("modid") or out["name"],
+                               version=str(m0.get("version", "")), loader="forge", depends=deps)
     except Exception:
         pass
     return out
@@ -5398,6 +5514,132 @@ def scan_mods(vid):
         "mc": _mc_of(vid), "dir": mdir,
         "mods": out, "disabled": total_disabled,
     }
+
+
+# ---- Mod 依赖 / 冲突检测（纯本地，读 mods 里的元数据） ----
+def analyze_mod_deps(vid, quiet=False):
+    """检查一个版本的 Mod 依赖关系，返回问题列表。
+    只把真正能确定的问题报出来，版本范围解析不了就不报，避免误判。
+    - missing   : 硬依赖没装（或在禁用目录里）
+    - disabled  : 依赖装了但被禁用
+    - conflict  : 某 Mod 声明 breaks/conflicts 的目标存在
+    - version   : 装了依赖但版本明显不满足约束
+    - duplicate : 两个 jar 声明同一个 mod id
+    - loader    : Mod 的加载器和实例加载器不符
+    """
+    meta = version_meta(vid)
+    inst_loader = (meta.get("loader") or "").lower()
+    scan = scan_mods(vid)
+    enabled = [m for m in scan["mods"] if m.get("enabled")]
+    disabled = [m for m in scan["mods"] if not m.get("enabled")]
+
+    # 建 id -> mod 索引（含 provides 别名），只算启用的
+    id_map = {}
+    def add_ids(m):
+        ids = {m["mod_id"].lower()} if m.get("mod_id") else set()
+        ids |= {str(x).lower() for x in (m.get("provides") or []) if x}
+        for i in ids:
+            id_map.setdefault(i, []).append(m)
+    for m in enabled:
+        add_ids(m)
+    enabled_ids = set(id_map)
+    disabled_ids = set()
+    for m in disabled:
+        info = _read_mod_meta(os.path.join(scan["dir"], m["file"]))
+        if info.get("id"):
+            disabled_ids.add(info["id"].lower())
+        disabled_ids |= {str(x).lower() for x in (info.get("provides") or []) if x}
+
+    issues = []
+
+    def push(kind, mod, target, msg):
+        issues.append({"kind": kind, "mod": mod, "target": target, "message": msg})
+
+    # 重新读一遍元数据拿 depends/breaks（scan_mods 的输出里没带这些字段）
+    infos = {}
+    for m in enabled:
+        infos[m["file"]] = _read_mod_meta(os.path.join(scan["dir"], m["file"]))
+
+    def disp(mid):
+        hit = id_map.get(str(mid).lower())
+        return hit[0]["title"] if hit else str(mid)
+
+    for m in enabled:
+        info = infos[m["file"]]
+        title = m["title"]
+        # 加载器不匹配：只对能明确识别的 Mod 判断，原版实例不报
+        ml = info.get("loader")
+        if ml and inst_loader and inst_loader != "原版":
+            ok = (ml == inst_loader
+                  or {ml, inst_loader} <= {"forge", "neoforge"}
+                  or {ml, inst_loader} <= {"fabric", "quilt"})
+            if not ok:
+                push("loader", title, ml,
+                     f"{title}{tr(' 是 ')}{ml}{tr(' 平台的 Mod，但当前实例是 ')}"
+                     f"{inst_loader}{tr('，可能无法加载')}")
+
+        for dep in info.get("depends") or []:
+            did = str(dep.get("id") or "").lower()
+            if not did or did in _BUILTIN_MOD_IDS or did in enabled_ids:
+                # 装了但版本明显不满足 → 只提示，不判定致命
+                if did in enabled_ids and dep.get("versions"):
+                    got = infos.get(id_map[did][0]["file"], {}).get("version") \
+                          or id_map[did][0].get("version", "")
+                    if not _version_ok(got, dep["versions"]):
+                        push("version", title, disp(did),
+                             f"{title}{tr(' 需要 ')}{disp(did)} {dep['versions']}"
+                             f"{tr('，当前装的是 ')}{got or tr('未知版本')}")
+                continue
+            if did in disabled_ids:
+                push("disabled", title, disp(did),
+                     f"{title}{tr(' 依赖 ')}{disp(did)}{tr('，但它现在被禁用了')}")
+            else:
+                push("missing", title, disp(did),
+                     f"{title}{tr(' 缺少前置 ')}{disp(did)}"
+                     + (f"（{dep['reason']}）" if dep.get("reason") else ""))
+
+        for dep in info.get("breaks") or []:
+            did = str(dep.get("id") or "").lower()
+            if did and did in enabled_ids and did not in {m["mod_id"].lower()}:
+                push("conflict", title, disp(did),
+                     f"{title}{tr(' 与 ')}{disp(did)}{tr(' 冲突，不能同时装')}")
+
+    # 重复 mod id（同一 id 被多个启用 jar 声明）
+    for mid, mods in id_map.items():
+        if mid in _BUILTIN_MOD_IDS or len(mods) < 2:
+            continue
+        names = " / ".join(x["title"] for x in mods)
+        push("duplicate", names, mid,
+             f"{names}{tr(' 都声明了同一个 Mod ID：')}{mid}{tr('，重复会导致加载失败')}")
+
+    order = {"missing": 0, "conflict": 1, "duplicate": 2,
+             "loader": 3, "disabled": 4, "version": 5}
+    issues.sort(key=lambda x: order.get(x["kind"], 9))
+
+    result = {
+        "ok": True, "version": vid, "mc": scan["mc"], "loader": meta.get("loader") or "原版",
+        "checked": len(enabled), "disabled": len(disabled), "issues": issues,
+        "count": len(issues),
+        "fatal": sum(1 for x in issues if x["kind"] in ("missing", "conflict", "duplicate")),
+    }
+    with _state_lock:
+        _state["mod_check"] = result
+    if not quiet:
+        record_event("mod_check", f"{vid}: {len(issues)} 个问题，致命 {result['fatal']}")
+    return result
+
+
+@app.route("/api/mods/analyze", methods=["POST"])
+def api_mods_analyze():
+    d = request.get_json(force=True, silent=True) or {}
+    vid = d.get("version")
+    if not vid:
+        return jsonify({"ok": False, "error": tr("参数缺失")})
+    try:
+        return jsonify(analyze_mod_deps(vid))
+    except Exception as e:
+        log(f"{tr('Mod 依赖检测失败: ')}{e}")
+        return jsonify({"ok": False, "error": str(e)})
 
 
 # ---- Modrinth 远程信息（后台跑，边跑边回填） ----

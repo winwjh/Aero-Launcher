@@ -25,7 +25,7 @@ import skin_render
 from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "4.0.3"
+APP_VERSION = "4.0.4"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式
@@ -6260,7 +6260,13 @@ class ModsPage(QWidget):
         self.btn_all.setObjectName("ModBtn")
         self.btn_all.setCursor(Qt.PointingHandCursor)
         self.btn_all.clicked.connect(self.toggle_select_all)
-        for b in (self.btn_folder, self.btn_import, self.btn_download, self.btn_all):
+        self.btn_check = QPushButton(tr("检查依赖"))
+        self.btn_check.setObjectName("ModBtn")
+        self.btn_check.setCursor(Qt.PointingHandCursor)
+        self.btn_check.setToolTip(tr("检查缺少的前置、Mod 冲突和重复 Mod"))
+        self.btn_check.clicked.connect(self.check_deps)
+        for b in (self.btn_folder, self.btn_import, self.btn_download,
+                  self.btn_all, self.btn_check):
             bar.addWidget(b)
         bar.addStretch(1)
         self.stat = QLabel("")
@@ -6620,6 +6626,45 @@ class ModsPage(QWidget):
         except Exception:
             pass
         self.win.goto(1)
+
+    def check_deps(self):
+        """检查当前版本的 Mod 依赖 / 冲突（纯本地，很快）"""
+        if not self.vid:
+            self.stat.setText(tr("先选一个版本"))
+            return
+        self.btn_check.setEnabled(False)
+        self.stat.setText(tr("正在检查依赖…"))
+        t = ApiThread("POST", "/api/mods/analyze", {"version": self.vid}, 60)
+        t.done.connect(self._on_check_deps)
+        t.start()
+
+    def _on_check_deps(self, d):
+        self.btn_check.setEnabled(True)
+        if not isinstance(d, dict) or not d.get("ok"):
+            self.stat.setText(tr("检查失败：") + str((d or {}).get("error", tr("未知错误"))))
+            return
+        issues = d.get("issues") or []
+        fatal = d.get("fatal", 0)
+        if not issues:
+            self.stat.setText(tr("检查完成，没发现问题"))
+            MessageDialog(
+                self, tr("依赖检查"),
+                f"{tr('已检查 ')}{d.get('checked', 0)}{tr(' 个 Mod，没有发现缺少前置、冲突或重复。')}",
+                "info").exec()
+            return
+        labels = {"missing": tr("缺少前置"), "conflict": tr("冲突"),
+                  "duplicate": tr("重复 Mod"), "loader": tr("平台不符"),
+                  "disabled": tr("前置被禁用"), "version": tr("版本可能不符")}
+        lines = [f"{tr('已检查 ')}{d.get('checked', 0)}{tr(' 个 Mod，发现 ')}"
+                 f"{len(issues)}{tr(' 个问题（其中 ')}{fatal}{tr(' 个可能导致无法启动）：')}", ""]
+        for i, it in enumerate(issues, 1):
+            tag = labels.get(it.get("kind"), it.get("kind", ""))
+            lines.append(f"{i}. [{tag}] {it.get('message', '')}")
+        if fatal:
+            lines += ["", tr("建议按上面的提示补齐前置、移除冲突或重复的 Mod 后再启动。")]
+        self.stat.setText(tr("检查发现 ") + f"{len(issues)}" + tr(" 个问题"))
+        MessageDialog(self, tr("依赖检查"), "\n".join(lines),
+                      "warn" if fatal else "info").exec()
 
     def _confirm(self, title, text):
         return QMessageBox.question(self, title, text, QMessageBox.Yes | QMessageBox.No,
@@ -9382,6 +9427,26 @@ class MainWindow(QWidget):
                 except Exception:
                     pass
                 self.show_error_analysis(crash["tail"], context=tr("游戏崩溃"))
+
+        # 启动前 Mod 依赖扫描：发现可能导致无法启动的问题，提示一次（id 去重，不拦截启动）
+        chk = s.get("mod_check")
+        if chk and chk.get("id") and chk.get("fatal"):
+            mid = chk["id"]
+            if mid != getattr(self, "_shown_modcheck_id", None):
+                self._shown_modcheck_id = mid
+                self._show_modcheck_notice(chk)
+
+    def _show_modcheck_notice(self, chk):
+        n, fatal = chk.get("count", 0), chk.get("fatal", 0)
+        text = (f"{tr('启动前检查 Mod 发现 ')}{n}{tr(' 个问题，其中 ')}{fatal}"
+                f"{tr(' 个可能导致游戏无法启动。')}\n\n"
+                + "\n".join(f"· {x.get('message', '')}" for x in (chk.get("issues") or [])[:5]))
+        if n > 5:
+            text += f"\n{tr('……还有 ')}{n - 5}{tr(' 个，去模组管理页点「检查依赖」看全部。')}"
+        try:
+            self.show_info(tr("Mod 依赖检查"), text, 7000)
+        except Exception:
+            pass
 
     # ---------- 报错自动分析 ----------
     def _start_crash_watch(self):
