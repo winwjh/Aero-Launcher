@@ -25,7 +25,7 @@ import skin_render
 from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "4.0.5"
+APP_VERSION = "4.0.6"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式
@@ -7532,6 +7532,384 @@ def warn_card(parent, title, text):
     return MessageDialog(parent, title, text, "warn").exec()
 
 
+class _HoldIconLabel(QLabel):
+    """关于页里可长按的图标：按住 3 秒发 held 信号，期间发进度 0→1 画一圈蓄力环。"""
+    held = Signal()
+    holdProgress = Signal(float)
+
+    HOLD_MS = 3000
+
+    def __init__(self, pixmap, parent=None):
+        super().__init__(parent)
+        self.setPixmap(pixmap)
+        self.setAlignment(Qt.AlignCenter)
+        self.setCursor(Qt.PointingHandCursor)
+        self._timer = QTimer(self)
+        self._timer.setInterval(30)
+        self._timer.timeout.connect(self._tick)
+        self._elapsed = 0
+        self._holding = False
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._holding = True
+            self._elapsed = 0
+            self._timer.start()
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._cancel()
+        super().mouseReleaseEvent(e)
+
+    def leaveEvent(self, e):
+        self._cancel()
+        super().leaveEvent(e)
+
+    def _cancel(self):
+        if not self._holding:
+            return
+        self._holding = False
+        self._timer.stop()
+        self._elapsed = 0
+        self.holdProgress.emit(0.0)
+        self.update()
+
+    def _tick(self):
+        self._elapsed += self._timer.interval()
+        p = min(1.0, self._elapsed / self.HOLD_MS)
+        self.holdProgress.emit(p)
+        self.update()
+        if self._elapsed >= self.HOLD_MS:
+            self._timer.stop()
+            self._holding = False
+            self._elapsed = 0
+            self.held.emit()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self._holding and self._elapsed > 0:
+            import math as _m
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            pen = QPen(QColor("#1fa04a"), 3)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            rect = QRectF(3, 3, self.width() - 6, self.height() - 6)
+            span = int(360 * min(1.0, self._elapsed / self.HOLD_MS) * 16)
+            p.drawArc(rect, 90 * 16, -span)
+            p.end()
+
+
+class _EggCanvas(QWidget):
+    """彩蛋画布：绿色线条逐笔把六边形 AL 图标绘制出来。progress 0→1。"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(260, 260)
+        self._p = 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setDuration(2600)
+        self._anim.setEasingCurve(QEasingCurve.InOutCubic)
+        self._anim.valueChanged.connect(self.setProgress)
+
+    def setProgress(self, v):
+        self._p = float(v)
+        self.update()
+
+    def start(self):
+        self._anim.start()
+
+    def paintEvent(self, e):
+        import math as _m
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        cx, cy = w / 2.0, h / 2.0
+        R = min(w, h) * 0.40
+
+        # 尖顶六边形的 6 个顶点（图上 90° 起，逆时针）
+        pts = [QPointF(cx + R * _m.cos(_m.radians(d)),
+                       cy - R * _m.sin(_m.radians(d)))
+               for d in (90, 30, -30, -90, -150, 150)]
+
+        prog = self._p
+        lp = min(1.0, prog / 0.78)            # 线条在 78% 进度时画完
+        pos = lp * 6.0
+        full = int(pos)
+        frac = pos - full
+
+        path = QPainterPath()
+        started = False
+        for i in range(6):
+            a, b = pts[i], pts[(i + 1) % 6]
+            if i < full:
+                if not started:
+                    path.moveTo(a)
+                    started = True
+                path.lineTo(b)
+            elif i == full and frac > 0:
+                if not started:
+                    path.moveTo(a)
+                    started = True
+                path.lineTo(QPointF(a.x() + (b.x() - a.x()) * frac,
+                                    a.y() + (b.y() - a.y()) * frac))
+                break
+            else:
+                break
+
+        if started:
+            glow = QPen(QColor(52, 211, 88, 66), 11)
+            glow.setCapStyle(Qt.RoundCap)
+            glow.setJoinStyle(Qt.RoundJoin)
+            p.setPen(glow)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+            main = QPen(QColor("#38d96f"), 4)
+            main.setCapStyle(Qt.RoundCap)
+            main.setJoinStyle(Qt.RoundJoin)
+            p.setPen(main)
+            p.drawPath(path)
+
+        # AL 字样：用线条手绘，不依赖字体（任何环境都能画出字母）
+        if prog > 0.6:
+            alpha = min(1.0, (prog - 0.6) / 0.25)
+            lw = R * 0.075             # 笔画粗细
+            ah = R * 0.52              # 字母高
+            aw = R * 0.34              # A 宽
+            base_y = cy + ah * 0.5
+            top_y = cy - ah * 0.5
+            # A：左斜 / 右斜 / 中横
+            a_l = QPointF(cx - aw * 1.05 - aw, base_y)
+            a_t = QPointF(cx - aw * 1.05 - aw * 0.5, top_y)
+            a_r = QPointF(cx - aw * 1.05, base_y)
+            # L：竖 + 底横
+            l_x = cx + aw * 0.15
+            l_top = QPointF(l_x, top_y)
+            l_bot = QPointF(l_x, base_y)
+            l_end = QPointF(l_x + aw * 0.95, base_y)
+            segs = [(a_l, a_t), (a_t, a_r),
+                    (QPointF(a_l.x() + aw * 0.22, base_y - ah * 0.34),
+                     QPointF(a_r.x() - aw * 0.22, base_y - ah * 0.34)),
+                    (l_top, l_bot), (l_bot, l_end)]
+            col = QColor(234, 255, 240)
+            col.setAlphaF(alpha)
+            pen_l = QPen(col)
+            pen_l.setWidthF(max(2.5, lw))
+            pen_l.setCapStyle(Qt.RoundCap)
+            pen_l.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen_l)
+            for s_a, s_b in segs:
+                p.drawLine(s_a, s_b)
+        p.end()
+
+
+class EasterEggDialog(QDialog):
+    """关于页长按图标 3 秒触发的彩蛋窗口。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(True)
+        self._drag = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 20, 20, 20)
+        card = QFrame()
+        card.setObjectName("EggCard")
+        card.setStyleSheet(
+            "#EggCard{background:#0e1612;border:1px solid #1d3a29;border-radius:18px;}")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(50)
+        shadow.setOffset(0, 12)
+        shadow.setColor(QColor(0, 0, 0, 120))
+        card.setGraphicsEffect(shadow)
+        outer.addWidget(card)
+
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(24, 22, 24, 16)
+        cl.setSpacing(6)
+        title = QLabel(tr("彩蛋"))
+        title.setStyleSheet("color:#4fe08a;font-size:15px;font-weight:bold;background:transparent;")
+        title.setAlignment(Qt.AlignCenter)
+        cl.addWidget(title)
+
+        self.canvas = _EggCanvas(self)
+        cl.addWidget(self.canvas, 0, Qt.AlignCenter)
+
+        tip = QLabel(tr("这是给你的小惊喜 · 点任意处关闭"))
+        tip.setStyleSheet("color:#5f8a6e;font-size:11px;background:transparent;")
+        tip.setAlignment(Qt.AlignCenter)
+        cl.addWidget(tip)
+
+        self.adjustSize()
+        self._center_on_parent()
+
+    def _center_on_parent(self):
+        p = self.parentWidget()
+        if p is None:
+            return
+        g = p.window().frameGeometry()
+        self.move(g.center().x() - self.width() // 2,
+                  g.center().y() - self.height() // 2)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._center_on_parent()
+        pop_in_window(self)
+        self.canvas.start()
+
+    def mousePressEvent(self, e):
+        self.accept()
+        e.accept()
+
+    def keyPressEvent(self, e):
+        self.accept()
+        e.accept()
+
+
+class AboutDialog(QDialog):
+    """关于弹窗：版本信息 + 自定义名称。双击顶栏 logo 弹出。"""
+    QSS = """
+    #AboutCard {{ background: {card}; border: 1px solid {card_line}; border-radius: 16px; }}
+    #AboutTitle {{ color: {text}; font-size: 21px; font-weight: bold; background: transparent; }}
+    #AboutVer {{ color: {accent}; font-size: 13px; background: transparent; }}
+    #AboutSub {{ color: {sub}; font-size: 12px; background: transparent; }}
+    #AboutNameLbl {{ color: {text}; font-size: 13px; font-weight: bold; background: transparent; }}
+    #AboutName {{ background: {field}; border: 1px solid {card_line}; border-radius: 8px;
+                  padding: 7px 10px; color: {text}; font-size: 13px; }}
+    #AboutHint {{ color: {muted}; font-size: 11px; background: transparent; }}
+    #AboutOK {{ background: {accent}; color: {on_accent}; border: none; border-radius: 8px;
+                padding: 8px 32px; font-size: 13px; font-weight: bold; }}
+    #AboutOK:hover {{ background: {accent_hover}; }}
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        c = theme_colors()
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(True)
+        self.setStyleSheet(self.QSS.format(**c))
+        self._drag = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 20, 20, 20)
+        card = QFrame()
+        card.setObjectName("AboutCard")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(40)
+        shadow.setOffset(0, 10)
+        shadow.setColor(QColor(20, 30, 40, 70))
+        card.setGraphicsEffect(shadow)
+        outer.addWidget(card)
+
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(30, 24, 30, 20)
+        cl.setSpacing(0)
+        cl.setAlignment(Qt.AlignCenter)
+
+        self.icon = _HoldIconLabel(brand_pixmap(104))
+        self.icon.held.connect(self.show_egg)
+        cl.addWidget(self.icon, 0, Qt.AlignCenter)
+
+        self.title = QLabel("Aero Launcher")
+        self.title.setObjectName("AboutTitle")
+        self.title.setAlignment(Qt.AlignCenter)
+        cl.addSpacing(6)
+        cl.addWidget(self.title)
+
+        self.ver = QLabel(f"v{APP_VERSION} · {backend.SYSTEM_NAME}")
+        self.ver.setObjectName("AboutVer")
+        self.ver.setAlignment(Qt.AlignCenter)
+        cl.addWidget(self.ver)
+
+        sub = QLabel(tr("免费 · 无广告 · 开源（GPL-3.0）"))
+        sub.setObjectName("AboutSub")
+        sub.setAlignment(Qt.AlignCenter)
+        cl.addWidget(sub)
+        cl.addSpacing(4)
+        hint = QLabel(tr("长按图标 3 秒有惊喜"))
+        hint.setObjectName("AboutHint")
+        hint.setAlignment(Qt.AlignCenter)
+        cl.addWidget(hint)
+        cl.addSpacing(16)
+
+        # 自定义名称：存 QSettings，改完即时生效在本弹窗标题上
+        self.settings = QSettings("WJH", "MCLauncher")
+        saved = (self.settings.value("custom_name") or "").strip()
+        lbl = QLabel(tr("自定义名称"))
+        lbl.setObjectName("AboutNameLbl")
+        cl.addWidget(lbl)
+        cl.addSpacing(6)
+        self.name_edit = QLineEdit(saved)
+        self.name_edit.setObjectName("AboutName")
+        self.name_edit.setPlaceholderText(tr("给自己起个名字"))
+        self.name_edit.setAlignment(Qt.AlignCenter)
+        self.name_edit.textChanged.connect(self.on_name_changed)
+        cl.addWidget(self.name_edit)
+        self.on_name_changed(saved)
+
+        cl.addSpacing(20)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        ok = QPushButton(tr("确定"))
+        ok.setObjectName("AboutOK")
+        ok.setCursor(Qt.PointingHandCursor)
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        row.addWidget(ok)
+        row.addStretch(1)
+        cl.addLayout(row)
+
+        self.adjustSize()
+        self._center_on_parent()
+
+    def on_name_changed(self, text):
+        name = (text or "").strip()
+        self.settings.setValue("custom_name", name)
+        self.title.setText(f"{name} 的 Aero Launcher" if name else "Aero Launcher")
+
+    def show_egg(self):
+        EasterEggDialog(self).exec()
+
+    def _center_on_parent(self):
+        p = self.parentWidget()
+        if p is None:
+            return
+        g = p.window().frameGeometry()
+        self.move(g.center().x() - self.width() // 2,
+                  g.center().y() - self.height() // 2)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None and e.buttons() & Qt.LeftButton:
+            self.move(e.globalPosition().toPoint() - self._drag)
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+        super().mouseReleaseEvent(e)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):
+            self.accept()
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._center_on_parent()
+        pop_in_window(self)
+
+
 class UpdateDialog(QDialog):
     """自绘「发现更新！」弹窗：标题 + 主题色分隔线 + 版本变化 + 更新内容 + 更新！冲！/取消"""
 
@@ -8620,8 +8998,12 @@ class MainWindow(QWidget):
         self.btn_logo.setIcon(QIcon(brand_pixmap(38)))
         self.btn_logo.setIconSize(QSize(38, 38))
         self.btn_logo.setCursor(Qt.PointingHandCursor)
-        self.btn_logo.setToolTip(f"Aero Launcher v{APP_VERSION}")
-        self.btn_logo.clicked.connect(lambda: self.goto(0))
+        self.btn_logo.setToolTip(f"Aero Launcher v{APP_VERSION}\n" + tr("双击查看关于"))
+        self.btn_logo.clicked.connect(self.on_logo_clicked)
+        # 单击回首页 / 双击弹关于：延迟 260ms 判定，双击时取消单击动作
+        self._logo_click_timer = QTimer(self)
+        self._logo_click_timer.setSingleShot(True)
+        self._logo_click_timer.timeout.connect(lambda: self.goto(0))
         rl.addWidget(self.btn_logo)
         rl.addSpacing(4)
 
@@ -9100,6 +9482,15 @@ class MainWindow(QWidget):
         """打开赞助弹窗（微信赞赏码，本地图片，离线可用）"""
         SponsorDialog(self).exec()
 
+
+    def on_logo_clicked(self):
+        """顶栏 logo：单击回首页，双击弹关于页（含自定义名称/彩蛋）"""
+        if self._logo_click_timer.isActive():
+            # 260ms 内的第二次点击 → 双击
+            self._logo_click_timer.stop()
+            AboutDialog(self).exec()
+        else:
+            self._logo_click_timer.start(260)
 
     def goto(self, idx, animate=True):
         self.stack.setCurrentIndex(idx)

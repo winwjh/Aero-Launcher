@@ -1168,4 +1168,11 @@ EN = {
     "Adoptium 整包给的是 Java ": "Adoptium package gave Java ",
     "，继续找其它源": ", trying other sources",
     "Java 整包不可用，改用 Mojang 运行时: ": "Java package unavailable, using Mojang runtime: ",
+    "彩蛋": "Easter egg",
+    "这是给你的小惊喜 · 点任意处关闭": "A little surprise for you · click anywhere to close",
+    "免费 · 无广告 · 开源（GPL-3.0）": "Free · No ads · Open source (GPL-3.0)",
+    "长按图标 3 秒有惊喜": "Hold the icon for 3 seconds for a surprise",
+    "自定义名称": "Custom name",
+    "给自己起个名字": "Give yourself a name",
+    "双击查看关于": "Double-click to view About",
 }
