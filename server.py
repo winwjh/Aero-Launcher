@@ -1818,10 +1818,117 @@ def find_suitable_java(need):
     return cands[0][2]
 
 
+def _install_java_archive(major, archive, ext):
+    """把下好的 Java 整包解压到 RUNTIME_DIR/java-<major>，返回 java.exe。
+    抽取成公共函数，华为云与 Adoptium 两条下载路径共用同一套解压/防穿越逻辑。"""
+    dest_root = os.path.join(RUNTIME_DIR, f"java-{major}")
+    set_progress(message=f"{tr('正在解压 Java ')}{major}…")
+    tmp = os.path.join(RUNTIME_DIR, f"_extract_{major}")
+    if os.path.isdir(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    try:
+        if ext == "zip":
+            with zipfile.ZipFile(archive) as z:
+                for m in z.infolist():
+                    name = os.path.normpath(m.filename)
+                    if name.startswith("..") or os.path.isabs(name):
+                        continue  # 防 zip 路径穿越
+                    z.extract(m, tmp)
+        else:
+            with tarfile.open(archive) as t:
+                t.extractall(tmp)  # noqa: S202 仅解压自官方 Java 包
+    finally:
+        try:
+            os.remove(archive)
+        except Exception:
+            pass
+
+    if not _find_java_in(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError(tr("解压后未找到 Java 可执行文件"))
+    if os.path.isdir(dest_root):
+        shutil.rmtree(dest_root, ignore_errors=True)
+    tops = os.listdir(tmp)
+    src = os.path.join(tmp, tops[0]) if len(tops) == 1 else tmp
+    shutil.move(src, dest_root)
+    shutil.rmtree(tmp, ignore_errors=True)
+    java_exe = _find_java_in(dest_root)
+    log(f"Java {major}{tr(' 安装完成: ')}{java_exe}")
+    set_progress(message=f"Java {major}{tr(' 就绪')}")
+    return java_exe
+
+
+def _ensure_java_huawei(major):
+    """首选：华为云 openjdk 镜像。国内 CDN，单个整包 + Range 分段并发，实测 ~5.5MB/s。
+    文件名固定指向该大版本最新小版本（openjdk-<major>_<os>-<arch>_bin.<ext>），
+    无需列目录。覆盖 9/10/12-27；Java 8/11 该镜像没有，返回 None 交给其它源。"""
+    if major in (8, 11):
+        return None
+    if SYSTEM_NAME == "windows":
+        sysname, arch, ext = "windows", "x64", "zip"
+    elif SYSTEM_NAME == "osx":
+        sysname = "macos"
+        arch = "aarch64" if platform.machine() == "arm64" else "x64"
+        ext = "tar.gz"
+    else:
+        sysname, ext = "linux", "tar.gz"
+        m = platform.machine().upper()
+        if m in ("ARM64", "AARCH64"):
+            arch = "aarch64"
+        elif m in ("X86", "I386", "I686"):
+            arch = "x86"
+        else:
+            arch = "x64"
+
+    name = f"openjdk-{major}_{sysname}-{arch}_bin.{ext}"
+    url = f"https://mirrors.huaweicloud.com/openjdk/{major}/{name}"
+    archive = os.path.join(RUNTIME_DIR, f"java-{major}-huawei.{ext}")
+    try:
+        h = _DL_SESSION.head(url, timeout=20, allow_redirects=True)
+        total = int(h.headers.get("content-length", 0) or 0)
+        # 华为云对不存在的路径返回 200 + 几十字节 HTML 占位，用状态码 + 体积双重挡掉
+        if h.status_code != 200 or total < 1024 * 1024:
+            return None
+        log(f"{tr('下载 Java ')}{major}{tr(' 整包: ')}{url}")
+        set_progress(message=f"{tr('正在下载 Java ')}{major}{tr(' 运行时…')}",
+                     percent=0, downloaded=0, total=total)
+        if not _download_file_mt(url, archive, "official", total, None):
+            # 不支持 Range / 分段失败 → 单连接兜底
+            set_progress(message=f"{tr('正在下载 Java ')}{major}{tr(' 运行时…')}",
+                         percent=0, downloaded=0, total=total)
+            with _DL_SESSION.get(url, stream=True, timeout=60, allow_redirects=True) as r:
+                r.raise_for_status()
+                got = 0
+                with open(archive, "wb") as f:
+                    for chunk in r.iter_content(256 * 1024):
+                        if is_cancelled():
+                            f.close()
+                            try:
+                                os.remove(archive)
+                            except Exception:
+                                pass
+                            raise Cancelled()
+                        if chunk:
+                            f.write(chunk)
+                            got += len(chunk)
+                            set_progress(message=f"{tr('正在下载 Java ')}{major}{tr(' 运行时…')}",
+                                         percent=int(got * 100 / total) if total else 0,
+                                         downloaded=got, total=total)
+        return _install_java_archive(major, archive, ext)
+    except Cancelled:
+        raise
+    except Exception as e:
+        log(f"{tr('华为云镜像不可用: ')}{e}")
+        return None
+
+
 def ensure_java(major):
     """本机没有就自动下载对应大版本的 Java。
-    优先 Adoptium 整包（单个 zip，国内镜像 + 8 段并发，快）；
-    Mojang 散文件运行时（403 个文件）降为兜底。两者都核对大版本。"""
+    优先华为云 openjdk 镜像（国内 CDN，单包分段，实测最快）；
+    Mojang 运行时（bmclapi 国内镜像）居中；
+    Adoptium 官方兜底（清华源已失效，官方会跳 GitHub，国内较慢）。
+    三条路径都核对大版本。"""
     os.makedirs(RUNTIME_DIR, exist_ok=True)
     dest_root = os.path.join(RUNTIME_DIR, f"java-{major}")
     existing = _find_java_in(dest_root)
@@ -1831,30 +1938,53 @@ def ensure_java(major):
     def ok(p):
         return bool(p) and _java_matches(java_version(p), major)
 
-    # 首选：Adoptium 整包（清华/华为/官方，一个文件分段下）
+    def done(p, note=""):
+        all_javas(force=True)          # 新装好的立刻能被自动选择看到
+        if note:
+            log(note)
+        log(f"Java {major}{tr(' 安装完成: ')}{p}")
+        set_progress(message=f"Java {major}{tr(' 就绪')}")
+        return p
+
+    # 首选：华为云 openjdk 整包（国内 CDN + Range 分段，实测最快）
+    java_exe = None
+    try:
+        java_exe = _ensure_java_huawei(major)
+    except Cancelled:
+        raise
+    except Exception as e:
+        log(f"{tr('华为云镜像不可用: ')}{e}")
+    if ok(java_exe):
+        return done(java_exe)
+
+    # 次选：Mojang 运行时（bmclapi 国内镜像，只有 8/16/17/21）
+    java_exe = None
+    try:
+        java_exe = _ensure_java_mojang(major, dest_root)
+    except Cancelled:
+        raise
+    except Exception as e:
+        log(f"{tr('Mojang 运行时不可用: ')}{e}")
+    if ok(java_exe):
+        return done(java_exe)
+    if java_exe:
+        log(f"{tr('Mojang 运行时给的是 Java ')}{java_version(java_exe)}"
+            f"{tr('，不是要的 ')}{major}，继续找其它源")
+
+    # 兜底：Adoptium 整包（清华源已 403，官方 API 跳 GitHub 较慢，留作最后手段）
     java_exe = None
     try:
         java_exe = _ensure_java_adoptium(major)
     except Cancelled:
         raise
     except Exception as e:
-        log(f"{tr('Java 整包不可用，改用 Mojang 运行时: ')}{e}")
-    if ok(java_exe):
-        all_javas(force=True)          # 新装好的立刻能被自动选择看到
-        log(f"Java {major}{tr(' 安装完成: ')}{java_exe}")
-        set_progress(message=f"Java {major}{tr(' 就绪')}")
-        return java_exe
-
-    # 兜底：Mojang 运行时（只有 8/16/17/21，要 25 会给 21，装完必须核对）
-    java_exe = _ensure_java_mojang(major, dest_root)
-    if not ok(java_exe) and java_exe:
-        log(f"{tr('Mojang 运行时给的是 Java ')}{java_version(java_exe)}"
-            f"{tr('，不是要的 ')}{major}")
+        log(f"{tr('Java 整包下载失败: ')}{e}")
     if java_exe:
-        all_javas(force=True)
-        log(f"Java {major}{tr(' 安装完成: ')}{java_exe}")
-        set_progress(message=f"Java {major}{tr(' 就绪')}")
-    return java_exe
+        if not ok(java_exe):
+            log(f"{tr('Adoptium 整包给的是 Java ')}{java_version(java_exe)}"
+                f"{tr('，不是要的 ')}{major}")
+        return done(java_exe)
+    return None
 
 
 # ---------- Mojang 官方 Java 运行时 ----------

@@ -1161,4 +1161,11 @@ EN = {
     "……还有 ": "…and ",
     " 个，去模组管理页点「检查依赖」看全部。": " more. Open the Mods page and click \"Check dependencies\" to see all.",
     "Mod 依赖检查": "Mod dependency check",
+    "华为云镜像不可用: ": "Huawei Cloud mirror unavailable: ",
+    " 整包: ": " full package: ",
+    "Mojang 运行时不可用: ": "Mojang runtime unavailable: ",
+    "Java 整包下载失败: ": "Java package download failed: ",
+    "Adoptium 整包给的是 Java ": "Adoptium package gave Java ",
+    "，继续找其它源": ", trying other sources",
+    "Java 整包不可用，改用 Mojang 运行时: ": "Java package unavailable, using Mojang runtime: ",
 }
