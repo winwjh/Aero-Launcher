@@ -25,7 +25,7 @@ import skin_render
 from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "4.0.7"
+APP_VERSION = "4.0.8"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式
@@ -1330,6 +1330,60 @@ def paint_wallpaper(p, w, h, kind, t):
                 p.drawEllipse(QRectF(xx * w - rr, s["y"] * h - rr, rr * 2, rr * 2))
 
 
+# 磨砂玻璃：这些 objectName 的控件是"面板方块"，自身区域内透出虚化壁纸。
+# 文字徽标(Badge/JavaTag)、按钮、输入框等不在内——它们应保持实色、清晰可读。
+_GLASS_BLOCK_NAMES = {
+    "Glass", "ResGroupCard", "ResDepCard", "PickCard", "LatestCard",
+    "ResSearchCard", "ResModCard", "ModCard", "ErrCard", "JoinCard",
+    "MsgCard", "EggCard", "AboutCard", "UpdateCard", "DlCard", "SpCard",
+    "SrvCard", "DLPopup", "FoldBar", "FoldList",
+    "VerRow", "VerRowOn", "JavaRow", "LoaderRow", "ModRow",
+    "DLRow", "ResFileRow", "NewsRow", "LogView",
+}
+
+
+def paint_glass_block(w, win):
+    """在面板方块自己的绘制里，先铺一层"它背后那块壁纸"的虚化副本。
+
+    用控件相对窗口的位置去虚化大图上取对应区域，因此滚动、换页、改尺寸后
+    坐标都自动正确；圆角裁剪后由控件自身的半透明 QSS 背景叠出主题色玻璃感。
+    必须在控件的 paintEvent 里（或对 Paint 事件）调用，画在内容之下。
+    """
+    if not glass_active():
+        return
+    # 只处理主窗口内的方块；对话框(关于/彩蛋/更新等)是独立窗口，映射坐标会错
+    try:
+        if w.window() is not win:
+            return
+    except Exception:
+        return
+    blur = getattr(win, "_glass_blur_pm", None)
+    if blur is None or blur.isNull():
+        return
+    try:
+        p = QPainter(w)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = w.rect()
+        # 控件左上角映射到窗口坐标，再换算到虚化大图上的源矩形
+        tl = w.mapTo(win, QPoint(0, 0))
+        offx, offy = getattr(win, "_bg_off", (0, 0))
+        sx, sy = tl.x() - offx, tl.y() - offy
+        src = QRect(sx, sy, r.width(), r.height())
+        # 圆角裁剪：与 QSS 里各卡片的 14~18px 圆角基本一致即可
+        path = QPainterPath()
+        rad = 16 if r.height() > 100 else 13
+        path.addRoundedRect(QRectF(r), rad, rad)
+        p.setClipPath(path)
+        p.drawPixmap(r, blur, src)
+        # 主题色薄雾：虚化壁纸带上玩家设置的主题色相
+        haze = QColor(THEME.get("accent") or DEFAULT_THEME["accent"])
+        haze.setAlpha(34 if not is_dark() else 48)
+        p.fillRect(r, haze)
+        p.end()
+    except Exception:
+        pass
+
+
 def paint_window_bg(win, extra_border=True):
     """在圆角裁剪内绘制：奶白渐变底 + 柔光斑 + 左侧栏 + 圆角描边"""
     c = theme_colors()
@@ -1348,41 +1402,41 @@ def paint_window_bg(win, extra_border=True):
     base.setColorAt(1.0, QColor(c["bg_bottom"]))
     p.fillRect(r, base)
 
-    # 自定义背景图片：铺满整个窗口（等比放大裁剪），覆盖底色与光斑
+    # 自定义背景图片：清晰铺满整个窗口（等比放大裁剪），覆盖底色与光斑。
+    # 磨砂玻璃不再把整张壁纸糊掉：壁纸始终清晰，只有面板块在自身圆角区域内
+    # 透出"自己背后那一块"虚化壁纸（见 _paint_glass_block）。这样壁纸本身清晰，
+    # 方块内部才是毛玻璃，才是真正的 frosted glass。
     img_path = THEME.get("bg_image") or ""
     bg_pm = None
     if img_path and os.path.isfile(img_path):
-        glass = glass_active()
-        key = (img_path, w, h, glass,
-               THEME.get("accent") if glass else "")
+        key = (img_path, w, h)
         bg_pm = getattr(win, "_bg_pm", None)
         if bg_pm is None or getattr(win, "_bg_pm_key", None) != key:
             src = QPixmap(img_path)
             if not src.isNull():
                 bg_pm = src.scaled(w, h, Qt.KeepAspectRatioByExpanding,
                                    Qt.SmoothTransformation)
-                if glass and not bg_pm.isNull():
-                    # 磨砂：高斯模糊铺底，再罩一层很淡的主题色统一色调。
-                    # 用 PIL 做模糊（QGraphicsBlurEffect 在无边框窗口上边缘会发黑）。
-                    try:
-                        from PIL import Image as _Img, ImageFilter as _IF
-                        qi = bg_pm.toImage().convertToFormat(QImage.Format_RGBA8888)
-                        pil = _Img.frombytes("RGBA", (qi.width(), qi.height()),
-                                             bytes(qi.constBits()))
-                        pil = pil.filter(_IF.GaussianBlur(22))
-                        bg_pm = QPixmap.fromImage(
-                            QImage(pil.tobytes(), pil.width, pil.height,
-                                   QImage.Format_RGBA8888))
-                    except Exception:
-                        pass
                 win._bg_pm, win._bg_pm_key = bg_pm, key
+                # 同一张壁纸的虚化副本，供面板块按位置裁切。尺寸/缩放与清晰图一致，
+                # 保证坐标一一对齐。PIL 做模糊（QGraphicsBlurEffect 边缘会发黑）。
+                blur = None
+                try:
+                    from PIL import Image as _Img, ImageFilter as _IF
+                    qi = bg_pm.toImage().convertToFormat(QImage.Format_RGBA8888)
+                    pil = _Img.frombytes("RGBA", (qi.width(), qi.height()),
+                                         bytes(qi.constBits()))
+                    pil = pil.filter(_IF.GaussianBlur(20))
+                    blur = QPixmap.fromImage(
+                        QImage(pil.tobytes(), pil.width, pil.height,
+                               QImage.Format_RGBA8888))
+                except Exception:
+                    blur = None
+                win._glass_blur_pm = blur
         if bg_pm is not None and not bg_pm.isNull():
-            p.drawPixmap((w - bg_pm.width()) // 2, (h - bg_pm.height()) // 2, bg_pm)
-            if glass:
-                # 主题色薄雾：让虚化壁纸带上玩家设置的主题色相
-                haze = QColor(THEME.get("accent") or DEFAULT_THEME["accent"])
-                haze.setAlpha(30 if not c.get("dark") else 42)
-                p.fillRect(r, haze)
+            offx = (w - bg_pm.width()) // 2
+            offy = (h - bg_pm.height()) // 2
+            win._bg_off = (offx, offy)
+            p.drawPixmap(offx, offy, bg_pm)
 
     if bg_pm is None:
         # 柔光斑：主题色 + 环境色，压得很淡。暗色下换成冷调微光，避免奶白斑把深底染灰。
@@ -2714,9 +2768,11 @@ class _FoldBar(QPushButton):
 
     def __init__(self, text):
         super().__init__(text)
+        self.setObjectName("FoldBar")
         self.setCursor(Qt.PointingHandCursor)
         self.setCheckable(True)
         self.setFixedHeight(52)
+        self.setProperty("glass_block", True)
         self.setStyleSheet(
             "QPushButton { background: #ffffff; border: 1px solid #ece7da;"
             " border-radius: 12px; text-align: left; padding-left: 18px;"
@@ -2750,6 +2806,7 @@ class _FoldGroup(QWidget):
         self.bar = _FoldBar(title)
         lay.addWidget(self.bar)
         self.list = QListWidget()
+        self.list.setObjectName("FoldList")
         self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.list.setMaximumHeight(240)
         self.list.setVisible(False)
@@ -4918,7 +4975,7 @@ class SettingsPage(QWidget):
         glass_row = QHBoxLayout()
         glass_row.setSpacing(14)
         glass_row.addLayout(field(tr("磨砂玻璃面板"), self.glass_combo))
-        glass_hint = QLabel(tr("设了背景图片后，面板会变成半透明玻璃，透出虚化的壁纸，颜色跟随主题色"))
+        glass_hint = QLabel(tr("设了背景图片后，壁纸保持清晰，面板方块内部变成毛玻璃，透出虚化壁纸并跟随主题色"))
         glass_hint.setObjectName("Hint")
         glass_hint.setWordWrap(True)
         glass_row.addWidget(glass_hint, 1)
@@ -9787,6 +9844,15 @@ class MainWindow(QWidget):
                 self.dl_popup.hide_animated()
 
     def eventFilter(self, obj, ev):
+        # 磨砂玻璃：面板方块在自身 Paint 时先铺一层"背后壁纸"的虚化副本，
+        # 随后控件自己的半透明 QSS 背景叠上来，形成 frosted glass。
+        # 壁纸本身清晰，只有这些方块内部虚化。
+        if ev.type() == QEvent.Paint and glass_active():
+            try:
+                if obj.objectName() in _GLASS_BLOCK_NAMES:
+                    paint_glass_block(obj, self)
+            except (RuntimeError, AttributeError):
+                pass
         # 浮层开着时点别处（不在浮层里、也不在胶囊上）→ 收起
         # 关窗/退出时控件会先被销毁，这里必须吞掉异常，否则每条事件都刷一次错误
         try:
