@@ -25,7 +25,7 @@ import skin_render
 from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "4.0.6"
+APP_VERSION = "4.0.7"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式
@@ -102,8 +102,22 @@ SUB = "#7b858d"
 
 # ---------------- 可自定义外观（设置页可改，存 QSettings） ----------------
 DEFAULT_THEME = {"accent": "#1fa04a", "bg": "#fdfaf3", "opacity": 1.0,
-                 "bg_image": "", "wp": "off", "mode": "light"}
+                 "bg_image": "", "wp": "off", "mode": "light", "glass": 1}
 THEME = dict(DEFAULT_THEME)
+
+
+def glass_active():
+    """磨砂玻璃模式：开关打开且设置了背景图片时才生效。
+
+    没有壁纸时保持原来的实色界面（否则玻璃底下没东西可透，纯属多此一举）。
+    """
+    return bool(THEME.get("glass", 1)) and bool(THEME.get("bg_image") or "")
+
+
+def _rgba(mix_hex, alpha):
+    """把一个 #rrggbb 按给定不透明度转成 Qt QSS 用的 rgba() 字符串"""
+    q = QColor(mix_hex)
+    return f"rgba({q.red()},{q.green()},{q.blue()},{alpha})"
 
 # 浅色 / 暗黑两套基础色。暗黑不是简单反色：单独调过对比度，保证正文可读。
 PALETTE_LIGHT = {
@@ -189,7 +203,7 @@ def theme_colors():
         soft_base, line_base = "#000000", "#000000"
     else:
         soft_base, line_base = "#ffffff", "#ffffff"
-    return {
+    c = {
         "accent": ac,
         "accent_hover": _mix(ac, soft_base, 0.16),
         "accent_soft": _mix(ac, "#000000", 0.62) if dark else _mix(ac, "#ffffff", 0.90),
@@ -213,10 +227,64 @@ def theme_colors():
         "row_hover": pal["row_hover"], "popup": pal["popup"],
         "dark": dark,
     }
+    # 磨砂玻璃：面板/卡片底色跟随主题色做成半透明，透出底下的虚化壁纸。
+    # 用主题色与白/黑混合后取中等透明度：既带主题色相，又保证叠在任意壁纸上
+    # 文字仍有足够对比度。边框用半透明白/灰勾出玻璃边缘。
+    if glass_active():
+        if dark:
+            g_base = _mix(ac, "#1a1f23", 0.72)   # 暗色玻璃：主题色压进深灰
+            g_alpha = 0.66
+            edge = "rgba(255,255,255,0.16)"
+            row_a = 0.52
+            field_a = 0.50
+        else:
+            g_base = _mix(ac, "#ffffff", 0.90)   # 浅色玻璃：主题色化到很淡
+            g_alpha = 0.72
+            edge = "rgba(255,255,255,0.85)"
+            row_a = 0.58
+            field_a = 0.62
+        c["glass"] = _rgba(g_base, g_alpha)
+        c["glass_border"] = edge
+        c["card"] = _rgba(g_base, min(0.94, g_alpha + 0.12))
+        c["row"] = _rgba(g_base, row_a)
+        c["row_hover"] = _rgba(g_base, min(0.96, row_a + 0.22))
+        c["field"] = _rgba(g_base, field_a)
+        c["field_hover"] = _rgba(g_base, min(0.96, field_a + 0.16))
+        c["surface"] = _rgba(g_base, row_a + 0.06)
+        c["popup"] = _rgba(g_base, 0.94)
+    return c
 
 
-def refresh_widget_styles(root, dark=None):
-    """切换明暗时刷新控件内联样式里的硬编码浅色。
+def _apply_glass_style(style, glass_bg, glass_border):
+    """把内联样式里写死的面板底色/边框换成玻璃色，保留 transparent。
+
+    只动 background 与 border 的颜色，不碰 color（文字色由明暗映射负责）。
+    """
+    if not style:
+        return style
+
+    def _bg(m):
+        if m.group(2).strip().lower().startswith(("transparent", "none")):
+            return m.group(0)
+        return m.group(1) + glass_bg
+
+    style = re.sub(
+        r'(background(?:-color)?\s*:\s*)(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\)|[a-zA-Z]+)',
+        _bg, style)
+
+    def _bd(m):
+        if m.group(2).strip().lower().startswith(("transparent", "none")):
+            return m.group(0)
+        return m.group(1) + glass_border
+
+    style = re.sub(
+        r'(border(?:-[^:]*)?\s*:\s*\d+px\s+solid\s+)(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\)|[a-zA-Z]+)',
+        _bd, style)
+    return style
+
+
+def refresh_widget_styles(root, dark=None, glass=None):
+    """切换明暗/玻璃时刷新控件内联样式里的硬编码颜色。
 
     各页面有近百处 setStyleSheet 直接写了 #ffffff / #22282d 这类颜色，
     Qt 不会自动跟着全局 QSS 变。这里统一把令牌替换一遍。
@@ -225,7 +293,10 @@ def refresh_widget_styles(root, dark=None):
     from PySide6.QtWidgets import QWidget as _QWidget
     if dark is None:
         dark = is_dark()
+    if glass is None:
+        glass = glass_active()
     mapping = _TOKEN_LIGHT_TO_DARK if dark else _TOKEN_DARK_TO_LIGHT
+    gc = theme_colors() if glass else None
     try:
         # 不能包含 root：root 的样式表是整份 QSS，已被 setStyleSheet(build_qss())
         # 统一生成。若在这里再按令牌替换写回，暗色那次的 QSS 会被当成
@@ -246,6 +317,8 @@ def refresh_widget_styles(root, dark=None):
             out = orig
             for a, b in mapping.items():
                 out = out.replace(a, b)
+            if glass:
+                out = _apply_glass_style(out, gc["glass"], gc["glass_border"])
             if out != w.styleSheet():
                 w.setStyleSheet(out)
         except Exception:
@@ -1279,16 +1352,37 @@ def paint_window_bg(win, extra_border=True):
     img_path = THEME.get("bg_image") or ""
     bg_pm = None
     if img_path and os.path.isfile(img_path):
-        key = (img_path, w, h)
+        glass = glass_active()
+        key = (img_path, w, h, glass,
+               THEME.get("accent") if glass else "")
         bg_pm = getattr(win, "_bg_pm", None)
         if bg_pm is None or getattr(win, "_bg_pm_key", None) != key:
             src = QPixmap(img_path)
             if not src.isNull():
                 bg_pm = src.scaled(w, h, Qt.KeepAspectRatioByExpanding,
                                    Qt.SmoothTransformation)
+                if glass and not bg_pm.isNull():
+                    # 磨砂：高斯模糊铺底，再罩一层很淡的主题色统一色调。
+                    # 用 PIL 做模糊（QGraphicsBlurEffect 在无边框窗口上边缘会发黑）。
+                    try:
+                        from PIL import Image as _Img, ImageFilter as _IF
+                        qi = bg_pm.toImage().convertToFormat(QImage.Format_RGBA8888)
+                        pil = _Img.frombytes("RGBA", (qi.width(), qi.height()),
+                                             bytes(qi.constBits()))
+                        pil = pil.filter(_IF.GaussianBlur(22))
+                        bg_pm = QPixmap.fromImage(
+                            QImage(pil.tobytes(), pil.width, pil.height,
+                                   QImage.Format_RGBA8888))
+                    except Exception:
+                        pass
                 win._bg_pm, win._bg_pm_key = bg_pm, key
         if bg_pm is not None and not bg_pm.isNull():
             p.drawPixmap((w - bg_pm.width()) // 2, (h - bg_pm.height()) // 2, bg_pm)
+            if glass:
+                # 主题色薄雾：让虚化壁纸带上玩家设置的主题色相
+                haze = QColor(THEME.get("accent") or DEFAULT_THEME["accent"])
+                haze.setAlpha(30 if not c.get("dark") else 42)
+                p.fillRect(r, haze)
 
     if bg_pm is None:
         # 柔光斑：主题色 + 环境色，压得很淡。暗色下换成冷调微光，避免奶白斑把深底染灰。
@@ -1317,8 +1411,13 @@ def paint_window_bg(win, extra_border=True):
     if wp in WP_KINDS and wp != "off":
         paint_wallpaper(p, w, h, wp, time.monotonic())
 
-    # 左侧图标栏底色 + 分隔线
-    p.fillRect(QRectF(0, 0, 84, h), QColor(c["rail"]))
+    # 左侧图标栏底色 + 分隔线（玻璃模式下透出虚化壁纸）
+    if glass_active():
+        rail_col = QColor(c["accent"])
+        rail_col.setAlpha(28 if not c.get("dark") else 40)
+    else:
+        rail_col = QColor(c["rail"])
+    p.fillRect(QRectF(0, 0, 84, h), rail_col)
     p.setPen(QPen(QColor(c["line_soft"]), 1))
     p.drawLine(84, 0, 84, h)
     # 圆角描边
@@ -4719,7 +4818,7 @@ class SettingsPage(QWidget):
         ltitle = QLabel(tr("外观"))
         ltitle.setObjectName("RowName")
         ll.addWidget(ltitle)
-        lhint = QLabel(tr("明暗模式 / 主题色 / 背景色 / 背景图片 / 动态壁纸 / 窗口透明度，改完立即生效并自动保存。"))
+        lhint = QLabel(tr("明暗模式 / 主题色 / 背景色 / 背景图片 / 动态壁纸 / 磨砂玻璃 / 窗口透明度，改完立即生效并自动保存。"))
         lhint.setObjectName("Hint")
         lhint.setWordWrap(True)
         ll.addWidget(lhint)
@@ -4808,6 +4907,22 @@ class SettingsPage(QWidget):
         wp_row.addLayout(field(tr("动态壁纸"), self.wp_combo))
         wp_row.addStretch()
         ll.addLayout(wp_row)
+
+        # 磨砂玻璃：设了背景图片后，面板变半透明玻璃透出虚化壁纸，颜色跟随主题色
+        self.glass_combo = RoundCombo()
+        self.glass_combo.addItem(tr("开启"), 1)
+        self.glass_combo.addItem(tr("关闭"), 0)
+        _g_idx = 0 if THEME.get("glass", 1) else 1
+        self.glass_combo.setCurrentIndex(_g_idx)
+        self.glass_combo.currentIndexChanged.connect(self.on_glass_changed)
+        glass_row = QHBoxLayout()
+        glass_row.setSpacing(14)
+        glass_row.addLayout(field(tr("磨砂玻璃面板"), self.glass_combo))
+        glass_hint = QLabel(tr("设了背景图片后，面板会变成半透明玻璃，透出虚化的壁纸，颜色跟随主题色"))
+        glass_hint.setObjectName("Hint")
+        glass_hint.setWordWrap(True)
+        glass_row.addWidget(glass_hint, 1)
+        ll.addLayout(glass_row)
         hl.addWidget(look)
 
         about = QFrame()
@@ -4862,6 +4977,10 @@ class SettingsPage(QWidget):
         self.wp_combo.blockSignals(True)
         self.wp_combo.setCurrentIndex(max(0, _wp_i))
         self.wp_combo.blockSignals(False)
+        _g_i = 0 if THEME.get("glass", 1) else 1
+        self.glass_combo.blockSignals(True)
+        self.glass_combo.setCurrentIndex(_g_i)
+        self.glass_combo.blockSignals(False)
         _m_i = self.mode_combo.findData(str(THEME.get("mode") or "light"))
         self.mode_combo.blockSignals(True)
         self.mode_combo.setCurrentIndex(max(0, _m_i))
@@ -4908,6 +5027,9 @@ class SettingsPage(QWidget):
 
     def on_wp_changed(self, i):
         self.win.apply_theme(wp=self.wp_combo.itemData(i))
+
+    def on_glass_changed(self, i):
+        self.win.apply_theme(glass=bool(self.glass_combo.itemData(i)))
 
     def on_opacity(self, v):
         self.opacity_val.setText(f"{v}%")
@@ -9169,6 +9291,7 @@ class MainWindow(QWidget):
             THEME["wp"] = str(self.settings.value("theme/wp", "off") or "off")
             mode = str(self.settings.value("theme/mode", "light") or "light")
             THEME["mode"] = mode if mode in ("light", "dark", "system") else "light"
+            THEME["glass"] = 1 if int(self.settings.value("theme/glass", 1) or 0) else 0
             if THEME["wp"] not in WP_KINDS:
                 THEME["wp"] = "off"
         except Exception:
@@ -9216,14 +9339,16 @@ class MainWindow(QWidget):
             self._wp_timer.stop()
 
     def apply_theme(self, accent=None, bg=None, opacity=None, bg_image=None,
-                    wp=None, mode=None, save=True):
-        """即时换肤：明暗 / 主题色 / 背景色 / 背景图片 / 动态壁纸 / 窗口透明度"""
+                    wp=None, mode=None, glass=None, save=True):
+        """即时换肤：明暗 / 主题色 / 背景色 / 背景图片 / 动态壁纸 / 磨砂玻璃 / 窗口透明度"""
         if accent:
             THEME["accent"] = accent
         if bg:
             THEME["bg"] = bg
         if bg_image is not None:
             THEME["bg_image"] = bg_image
+        if glass is not None:
+            THEME["glass"] = 1 if glass else 0
         if wp is not None and wp in WP_KINDS:
             THEME["wp"] = wp
         if mode is not None and mode in ("light", "dark", "system"):
@@ -9232,13 +9357,16 @@ class MainWindow(QWidget):
             THEME["opacity"] = max(0.55, min(1.0, float(opacity)))
         dark = is_dark()
         self._sys_dark = dark
+        # 壁纸/玻璃变了要重建虚化缓存
+        if bg_image is not None or glass is not None or opacity is not None:
+            self._bg_pm, self._bg_pm_key = None, None
         # 内联样式大量用 f"color:{TEXT}"，让全局常量跟随明暗，新建控件直接正确
         global TEXT, SUB
         _c = theme_colors()
         TEXT, SUB = _c["text"], _c["sub"]
         self.setStyleSheet(build_qss())
-        # 内联样式写死的颜色统一跟着明暗走
-        refresh_widget_styles(self, dark)
+        # 内联样式写死的颜色统一跟着明暗/玻璃走
+        refresh_widget_styles(self, dark, glass_active())
         # 矢量图标是画出来的位图，QSS 管不到，切主题后要按新颜色重画
         refresh_icons(self)
         self.setWindowOpacity(THEME["opacity"])
@@ -9256,6 +9384,7 @@ class MainWindow(QWidget):
             self.settings.setValue("theme/wp", THEME.get("wp", "off"))
             self.settings.setValue("theme/mode", THEME.get("mode", "light"))
             self.settings.setValue("theme/opacity", THEME["opacity"])
+            self.settings.setValue("theme/glass", THEME.get("glass", 1))
 
     # ---------- 更新 ----------
     def update_url(self):

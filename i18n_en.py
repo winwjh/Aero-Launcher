@@ -1175,4 +1175,10 @@ EN = {
     "自定义名称": "Custom name",
     "给自己起个名字": "Give yourself a name",
     "双击查看关于": "Double-click to view About",
+    "开启": "On",
+    "磨砂玻璃面板": "Frosted glass panels",
+    "设了背景图片后，面板会变成半透明玻璃，透出虚化的壁纸，颜色跟随主题色":
+        "With a background image set, panels turn into translucent glass that reveals the blurred wallpaper, tinted by your accent color",
+    "明暗模式 / 主题色 / 背景色 / 背景图片 / 动态壁纸 / 磨砂玻璃 / 窗口透明度，改完立即生效并自动保存。":
+        "Color mode / accent / background color / background image / live wallpaper / frosted glass / window opacity — changes apply instantly and save automatically.",
 }
