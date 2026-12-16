@@ -25,7 +25,7 @@ import skin_render
 from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "4.0.8"
+APP_VERSION = "4.0.9"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式
@@ -1466,12 +1466,19 @@ def paint_window_bg(win, extra_border=True):
         paint_wallpaper(p, w, h, wp, time.monotonic())
 
     # 左侧图标栏底色 + 分隔线（玻璃模式下透出虚化壁纸）
+    rail_rect = QRectF(0, 0, 84, h)
     if glass_active():
+        # 左侧栏也跟面板方块一样，先铺一层"它背后那块"虚化壁纸，
+        # 再叠主题色薄雾。这样壁纸整体清晰，唯独左侧栏透出的是虚化副本。
+        blur = getattr(win, "_glass_blur_pm", None)
+        if blur is not None and not blur.isNull():
+            offx, offy = getattr(win, "_bg_off", (0, 0))
+            p.drawPixmap(rail_rect, blur, QRectF(offx, offy, 84, h))
         rail_col = QColor(c["accent"])
         rail_col.setAlpha(28 if not c.get("dark") else 40)
     else:
         rail_col = QColor(c["rail"])
-    p.fillRect(QRectF(0, 0, 84, h), rail_col)
+    p.fillRect(rail_rect, rail_col)
     p.setPen(QPen(QColor(c["line_soft"]), 1))
     p.drawLine(84, 0, 84, h)
     # 圆角描边
