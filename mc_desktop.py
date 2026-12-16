@@ -25,7 +25,7 @@ import skin_render
 from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "4.0.9"
+APP_VERSION = "4.0.10"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式

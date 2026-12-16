@@ -3809,6 +3809,10 @@ def api_cancel():
             t = _TASKS.get(tid)
             if t:
                 t["cancel"] = True
+            # 下载用 ThreadPoolExecutor 开子线程并发跑，子线程没有继承 _tlocal.task，
+            # is_cancelled() 在子线程里读的是全局位。这里必须同时置全局位，
+            # 否则只取消了任务本身，真正下载的子线程看不到，点了取消仍继续下载。
+            _state["cancel"] = True
         else:
             _state["cancel"] = True
             for t in _TASKS.values():
