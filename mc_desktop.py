@@ -25,7 +25,7 @@ import skin_render
 from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "4.0.10"
+APP_VERSION = "4.0.11"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式
@@ -1336,7 +1336,7 @@ _GLASS_BLOCK_NAMES = {
     "Glass", "ResGroupCard", "ResDepCard", "PickCard", "LatestCard",
     "ResSearchCard", "ResModCard", "ModCard", "ErrCard", "JoinCard",
     "MsgCard", "EggCard", "AboutCard", "UpdateCard", "DlCard", "SpCard",
-    "SrvCard", "DLPopup", "FoldBar", "FoldList",
+    "SrvCard", "DLPopup", "FoldBar", "FoldList", "ResList",
     "VerRow", "VerRowOn", "JavaRow", "LoaderRow", "ModRow",
     "DLRow", "ResFileRow", "NewsRow", "LogView",
 }
@@ -1409,7 +1409,7 @@ def paint_window_bg(win, extra_border=True):
     img_path = THEME.get("bg_image") or ""
     bg_pm = None
     if img_path and os.path.isfile(img_path):
-        key = (img_path, w, h)
+        key = (img_path, w, h, is_dark())
         bg_pm = getattr(win, "_bg_pm", None)
         if bg_pm is None or getattr(win, "_bg_pm_key", None) != key:
             src = QPixmap(img_path)
@@ -1426,6 +1426,13 @@ def paint_window_bg(win, extra_border=True):
                     pil = _Img.frombytes("RGBA", (qi.width(), qi.height()),
                                          bytes(qi.constBits()))
                     pil = pil.filter(_IF.GaussianBlur(20))
+                    # 洗淡：毛玻璃应是低对比雾面。若壁纸本身很亮很艳（如青绿渐变），
+                    # 直接透上来会把面板底冲亮、浅色文字糊掉。叠一层中性底色压低
+                    # 壁纸的彩度与对比，仍保留明暗纹理，文字就能读清。
+                    veil = "#10171b" if is_dark() else "#f6f4ee"
+                    veil_a = 0.58 if is_dark() else 0.50
+                    layer = _Img.new("RGBA", pil.size, veil)
+                    pil = _Img.blend(pil.convert("RGBA"), layer, veil_a)
                     blur = QPixmap.fromImage(
                         QImage(pil.tobytes(), pil.width, pil.height,
                                QImage.Format_RGBA8888))
@@ -1473,9 +1480,12 @@ def paint_window_bg(win, extra_border=True):
         blur = getattr(win, "_glass_blur_pm", None)
         if blur is not None and not blur.isNull():
             offx, offy = getattr(win, "_bg_off", (0, 0))
-            p.drawPixmap(rail_rect, blur, QRectF(offx, offy, 84, h))
+            # 左侧栏左上角在窗口 (0,0)，对应虚化大图上的源点是 (-offx,-offy)。
+            # 之前写成 (offx,offy)——缩放后这是负偏移，源矩形落到图外，虚化没画上
+            # （所以左侧栏透出的是清晰壁纸）。符号取反才与面板块坐标口径一致。
+            p.drawPixmap(rail_rect, blur, QRectF(-offx, -offy, 84, h))
         rail_col = QColor(c["accent"])
-        rail_col.setAlpha(28 if not c.get("dark") else 40)
+        rail_col.setAlpha(34 if not c.get("dark") else 48)
     else:
         rail_col = QColor(c["rail"])
     p.fillRect(rail_rect, rail_col)
@@ -3408,11 +3418,11 @@ class DownloadPage(QWidget):
         rl = QListWidget()
         rl.setObjectName("ResList")
         rl.setStyleSheet(
-            "QListWidget#ResList { background: #ffffff; border: 1px solid "
+            f"QListWidget#ResList {{ background: {c['card']}; border: 1px solid "
             f"{c['line']}; border-radius: 14px; padding: 6px; }}"
             "QListWidget#ResList::item { border: none; border-radius: 10px; }"
             f"QListWidget#ResList::item:selected {{ background: {c['accent_soft']}; }}"
-            "QListWidget#ResList::item:hover { background: #f6f8f7; }")
+            f"QListWidget#ResList::item:hover {{ background: {c['hover']}; }}")
         rl.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         rl.itemClicked.connect(lambda item, k=rtype: self.res_open_detail(k, item))
         rl.itemDoubleClicked.connect(lambda item, k=rtype: self.res_open_detail(k, item))
