@@ -25,7 +25,7 @@ import skin_render
 from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "4.0.11"
+APP_VERSION = "4.0.12"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式
@@ -7015,33 +7015,54 @@ class LogPage(QWidget):
 
 # ---------------- 报错自动分析 ----------------
 class ErrorReportDialog(QDialog):
-    """报错自动分析弹窗：结论 + 原因 + 建议 + 原始报错，一键复制"""
+    """报错自动分析弹窗：定位到的关键点 + 结论 + 原因 + 建议 + 一键修复 + 原始报错"""
+
+    ACTION_LABELS = {
+        "fix_assets": "重下资源文件",
+        "java_version": "自动选 Java",
+        "java_auto": "自动选 Java",
+        "fix_ram": "调整内存",
+        "install_mod": "去装前置 Mod",
+        "open_mods": "去模组管理",
+        "open_folder": "打开存档目录",
+        "open_log": "查看完整日志",
+        "copy": "复制分析",
+    }
 
     QSS = """
-#ErrCard {{ background: #ffffff; border: 1px solid {line}; border-radius: 14px; }}
-#ErrTitle {{ color: {accent}; font-size: 20px; font-weight: bold; background: transparent; }}
+#ErrCard {{ background: {card}; border: 1px solid {line}; border-radius: 14px; }}
+#ErrTitle {{ color: {text}; font-size: 20px; font-weight: bold; background: transparent; }}
 #ErrRule {{ background: {accent}; border: none; }}
-#ErrVerdict {{ color: #c0392b; font-size: 16px; font-weight: bold; background: transparent; }}
-#ErrReason {{ color: #4a545b; font-size: 13px; background: transparent; }}
-#ErrTip {{ color: #4a545b; font-size: 13px; background: transparent; }}
-#ErrCtx {{ color: #8a949c; font-size: 12px; background: transparent; }}
+#ErrVerdict {{ color: {accent}; font-size: 16px; font-weight: bold; background: transparent; }}
+#ErrReason {{ color: {text}; font-size: 13px; background: transparent; }}
+#ErrTip {{ color: {text}; font-size: 13px; background: transparent; }}
+#ErrCtx {{ color: {sub}; font-size: 12px; background: transparent; }}
+#ErrEvidence {{
+  background: {field}; border: 1px solid {line_soft}; border-left: 3px solid {accent};
+  border-radius: 8px; color: {log_text}; font-size: 11px;
+}}
 #ErrRaw {{
   background: {surface}; border: 1px solid {line_soft}; border-radius: 10px;
-  color: #4a545b; font-size: 11px;
+  color: {log_text}; font-size: 11px;
 }}
 #ErrCopy {{
-  background: #ffffff; color: {accent}; border: 1px solid {accent};
+  background: {card}; color: {accent}; border: 1px solid {accent};
   border-radius: 8px; padding: 7px 16px; font-size: 13px;
 }}
 #ErrCopy:hover {{ background: {accent_soft}; }}
+#ErrFix {{
+  background: {accent_soft}; color: {accent}; border: 1px solid {accent_line};
+  border-radius: 8px; padding: 7px 14px; font-size: 13px;
+}}
+#ErrFix:hover {{ background: {accent_soft2}; }}
 #ErrClose {{
-  background: {accent}; color: #ffffff; border: none;
+  background: {accent}; color: {on_accent}; border: none;
   border-radius: 8px; padding: 7px 22px; font-size: 13px;
 }}
 #ErrClose:hover {{ background: {accent_dark}; }}
 """
 
-    def __init__(self, parent, res, raw, context=""):
+    def __init__(self, parent, res, raw, context="", ctx=None):
         super().__init__(parent)
         c = theme_colors()
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
@@ -7086,12 +7107,20 @@ class ErrorReportDialog(QDialog):
         cl.addWidget(rule)
         cl.addSpacing(14)
 
+        self._res = res
+        self._ctx = ctx or {}
         if res:
             verdict = QLabel(f"{tr('大概率是：')}{tr(res['title'])}")
             verdict.setObjectName("ErrVerdict")
             verdict.setWordWrap(True)
             cl.addWidget(verdict)
-            cl.addSpacing(8)
+            cl.addSpacing(6)
+            if res.get("summary"):
+                sm = QLabel(tr(res["summary"]))
+                sm.setObjectName("ErrReason")
+                sm.setWordWrap(True)
+                cl.addWidget(sm)
+                cl.addSpacing(6)
             reason = QLabel(tr(res["reason"]))
             reason.setObjectName("ErrReason")
             reason.setWordWrap(True)
@@ -7108,6 +7137,42 @@ class ErrorReportDialog(QDialog):
             verdict.setObjectName("ErrVerdict")
             verdict.setWordWrap(True)
             cl.addWidget(verdict)
+
+        # 关键证据行：直接看到崩溃报告 Description / Caused by 定位到的那一行
+        evidence = (res or {}).get("evidence") or []
+        if evidence:
+            cl.addSpacing(12)
+            ev_label = QLabel(tr("定位到的关键点"))
+            ev_label.setObjectName("ErrCtx")
+            cl.addWidget(ev_label)
+            cl.addSpacing(4)
+            ev_view = QPlainTextEdit()
+            ev_view.setObjectName("ErrEvidence")
+            ev_view.setReadOnly(True)
+            ev_view.setPlainText("\n".join(str(x)[:240] for x in evidence[:3]))
+            ev_view.setLineWrapMode(QPlainTextEdit.NoWrap)
+            ev_view.setFixedHeight(min(84, 26 + 18 * len(evidence[:3])))
+            cl.addWidget(ev_view)
+
+        # 一键修复（只对有把握的动作给按钮）
+        actions = (res or {}).get("actions") or []
+        if actions:
+            cl.addSpacing(12)
+            act_lay = QHBoxLayout()
+            act_lay.setSpacing(8)
+            for act in actions[:2]:
+                aid = act.get("id") if isinstance(act, dict) else str(act)
+                label = self.ACTION_LABELS.get(aid)
+                if not label:
+                    continue
+                b = QPushButton(tr(label))
+                b.setObjectName("ErrFix")
+                b.setCursor(Qt.PointingHandCursor)
+                b.clicked.connect(lambda _checked=False, a=act: self._action_clicked(a))
+                act_lay.addWidget(b)
+            act_lay.addStretch()
+            if act_lay.count() > 1:
+                cl.addLayout(act_lay)
 
         cl.addSpacing(12)
         raw_label = QLabel(tr("原始报错"))
@@ -7144,13 +7209,85 @@ class ErrorReportDialog(QDialog):
 
         self._report = self._build_text(res, raw, context)
 
+    def _action_clicked(self, act):
+        aid = act.get("id") if isinstance(act, dict) else str(act)
+        data = (act.get("data") if isinstance(act, dict) else None) or {}
+        win = self.parent()
+        while win is not None and not hasattr(win, "toast"):
+            win = win.parent()
+        vid = self._ctx.get("vid") or (getattr(win, "version", "") if win else "")
+        if aid == "copy":
+            self._copy()
+            return
+        if aid == "open_log":
+            self.accept()
+            if win is not None:
+                win.goto(4)
+            return
+        if aid in ("open_mods", "install_mod"):
+            mod = data.get("mod") or ""
+            self.accept()
+            if win is not None:
+                win.goto(1)
+                if mod:
+                    win.toast.show_info(tr("搜索前置 Mod"),
+                                        f"{tr('到资源下载里搜 ')}{mod}", 4000)
+                else:
+                    win.toast.show_info(tr("模组管理"), tr("到资源下载 → 模组里检查依赖"), 3200)
+            return
+        if aid == "open_folder":
+            try:
+                Api.post("/api/open_folder", {"version": vid}, timeout=10)
+            except Exception:
+                pass
+            return
+        api_action = {"java_version": "java_auto", "java_auto": "java_auto",
+                      "fix_assets": "fix_assets", "fix_ram": "fix_ram"}.get(aid)
+        if not api_action:
+            return
+        payload = {"action": api_action, "version": vid}
+        if api_action == "fix_assets" and (self._res or {}).get("rule_id") == "libraries":
+            payload["remove_jar"] = True
+        try:
+            r = Api.post("/api/crash/repair", payload, timeout=20).json()
+        except Exception as e:
+            if win is not None:
+                win.toast.show_result(False, f"{tr('修复失败：')}{e}")
+            return
+        if not r.get("ok"):
+            if win is not None:
+                win.toast.show_result(False, r.get("error") or tr("未知错误"))
+            return
+        # 同步设置页 UI，否则下次启动仍用界面上的旧值
+        if win is not None:
+            sp = getattr(win, "settings_page", None)
+            if sp is not None:
+                if api_action == "java_auto" and hasattr(sp, "java_edit"):
+                    sp.java_edit.setText("")
+                if api_action == "fix_ram" and hasattr(sp, "ram_combo"):
+                    gb = int(r.get("ram", 2048) // 1024)
+                    for i in range(sp.ram_combo.count()):
+                        if sp.ram_combo.itemText(i).startswith(f"{gb} "):
+                            sp.ram_combo.setCurrentIndex(i)
+                            break
+        self.accept()
+        if win is not None:
+            win.toast.show_result(True, r.get("message") or tr("已修复"))
+            QTimer.singleShot(3200, win.toast.hide)
+
     def _build_text(self, res, raw, context):
         lines = []
         if context:
             lines.append(f"{tr('场景：')}{tr(context)}")
         if res:
             lines.append(f"{tr('大概率是：')}{tr(res['title'])}")
+            if res.get("summary"):
+                lines.append(tr(res["summary"]))
             lines.append(tr(res["reason"]))
+            if res.get("evidence"):
+                lines.append(tr("定位到的关键点："))
+                for ev in res["evidence"][:3]:
+                    lines.append(f"  {ev}")
             lines.append(tr("建议："))
             for tip in res["tips"]:
                 lines.append(f"  - {tr(tip)}")
@@ -10029,7 +10166,8 @@ class MainWindow(QWidget):
                     Api.post("/api/game_crash/ack", {"id": cid}, timeout=5)
                 except Exception:
                     pass
-                self.show_error_analysis(crash["tail"], context=tr("游戏崩溃"))
+                self.show_error_analysis(crash["tail"], context=tr("游戏崩溃"),
+                                         ctx=crash.get("context"))
 
         # 启动前 Mod 依赖扫描：发现可能导致无法启动的问题，提示一次（id 去重，不拦截启动）
         chk = s.get("mod_check")
@@ -10070,16 +10208,16 @@ class MainWindow(QWidget):
             return
         self.goto(4)
 
-    def show_error_analysis(self, text, context=""):
+    def show_error_analysis(self, text, context="", ctx=None):
         """把错误文本交给分析器：命中已知模式弹分析卡片，普通提示仍走老消息框"""
         text = (text or "").strip()
         if not text:
             return
-        res = error_analyzer.analyze(text)
+        res = error_analyzer.analyze(text, ctx)
         if res is None:
             info_card(self, tr("提示"), text)
             return
-        ErrorReportDialog(self, res, text, context=context).exec()
+        ErrorReportDialog(self, res, text, context=context, ctx=ctx).exec()
 
     def show_last_session(self):
         """启动 2 秒后检查上次会话：崩溃 / 被杀 / 断电就弹窗分析，正常退出不打扰"""

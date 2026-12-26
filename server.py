@@ -665,7 +665,7 @@ def load_last_session():
                         text = f.read()[-8000:]
             except Exception:
                 pass
-        res = error_analyzer.analyze(text)
+        res = error_analyzer.analyze(text, {"vid": d.get("version") or ""})
         context = tr("上次游戏崩溃") if crash_log else tr("上次启动器异常退出")
         return {"abnormal": True,
                 "context": context,
@@ -2954,6 +2954,12 @@ def launch_thread(vid, username, ram_mb, java_override, account=None):
         os.makedirs(LOGS_DIR, exist_ok=True)
         logfile = open(os.path.join(LOGS_DIR, f"game_{vid}.log"), "w", encoding="utf-8", errors="replace")
         started_at = time.time()
+        try:
+            _last_launch_ctx.clear()
+            _last_launch_ctx.update(_crash_context(vid, java_exe=java_exe,
+                                                   ram_mb=ram_mb, vjson=vjson))
+        except Exception:
+            pass
         proc = subprocess.Popen(cmd, cwd=MC_DIR, stdout=logfile,
                                 stderr=subprocess.STDOUT, **_nowin())
         log(f"{tr('游戏进程已启动 PID=')}{proc.pid}{tr('，日志: launcher_logs/game_')}{vid}.log")
@@ -3026,7 +3032,57 @@ _CRASH_MARKERS = (
     "minecraft crash report", "---- minecraft crash report ----",
     "fatal error", "process exited with code", "outofmemoryerror",
     "caused by:", "stacktrace", "堆栈", "崩溃",
+    "mod loading has failed", "missing or unsupported mandatory dependencies",
+    "failed to load texture", "missing texture", "unsupportedclassversionerror",
+    "pixel format not accelerated", "mixin apply failed", "modloadingexception",
 )
+
+
+def _crash_context(vid, java_exe=None, ram_mb=0, vjson=None):
+    """给崩溃分析带上现场信息：实际游戏版本、加载器、Java 大版本、内存、已装 Mod。"""
+    try:
+        vjson = vjson or load_version_json(vid)
+    except Exception:
+        vjson = {}
+    mc = (vjson.get("inheritsFrom") or vjson.get("id") or vjson.get("assets") or vid)
+    try:
+        base = vjson.get("inheritsFrom")
+        if base:
+            bj = load_version_json(base)
+            mc = bj.get("id") or mc
+    except Exception:
+        pass
+    low = str(vid).lower()
+    loader = ("fabric" if "fabric" in low else
+              "neoforge" if "neoforge" in low else
+              "forge" if "forge" in low else
+              "optifine" if "optifine" in low else "vanilla")
+    java_major = 0
+    if java_exe:
+        try:
+            java_major = int(java_info(java_exe).get("major") or 0)
+        except Exception:
+            pass
+    if not java_major:
+        try:
+            p = load_config().get("java") or ""
+            if p and os.path.isfile(p):
+                java_major = int(java_info(p).get("major") or 0)
+        except Exception:
+            pass
+    mods = []
+    try:
+        md = os.path.join(game_dir_for(vid), "mods")
+        if os.path.isdir(md):
+            mods = sorted(x for x in os.listdir(md) if x.lower().endswith(".jar"))[:60]
+    except Exception:
+        pass
+    return {"vid": vid, "mc": mc, "loader": loader, "java": java_exe or "",
+            "java_major": java_major,
+            "ram": round(ram_mb / 1024.0, 1) if ram_mb else 0, "mods": mods}
+
+
+_last_launch_ctx = {}
 
 
 def _has_crash_evidence(text):
@@ -3213,7 +3269,6 @@ def _watch_game(proc, vid, started_at=None):
     if cancelled:
         return  # 用户主动取消，别把强杀当成崩溃弹分析窗
     record_event("game_exit", f"{vid} exit={code}")
-    record_event("game_exit", f"{vid} exit={code}")
     # -1（被信号结束）/ 手动关闭常见退出码，且日志无崩溃证据 → 不弹
     tail = find_latest_crash(since=started_at) if code != 0 else ""
     if tail:
@@ -3232,6 +3287,8 @@ def _watch_game(proc, vid, started_at=None):
         with _state_lock:
             _state["game_crash"] = {
                 "id": time.time(), "vid": vid, "exit": code, "tail": tail,
+                "context": dict(_last_launch_ctx) if _last_launch_ctx.get("vid") == vid
+                           else _crash_context(vid),
             }
         if tail:
             log(tr("已抓取最近一条崩溃报告，准备自动分析"))
@@ -4217,6 +4274,88 @@ def api_crash_report():
         return jsonify({"ok": False, "error": str(e)})
     return jsonify({"ok": True, "found": True, "name": os.path.basename(p),
                     "mtime": mt, "size": os.path.getsize(p), "tail": txt[-6000:]})
+
+
+@app.route("/api/crash/repair", methods=["POST"])
+def api_crash_repair():
+    """崩溃弹窗的一键修复：只清缓存 / 改设置，绝不碰存档和模组。
+    action: fix_assets | java_auto | fix_ram
+    """
+    d = request.get_json(force=True, silent=True) or {}
+    action = (d.get("action") or "").strip()
+    vid = (d.get("version") or load_config().get("version") or "").strip()
+
+    if action == "fix_assets":
+        removed = []
+        try:
+            vj = load_version_json(vid) if vid else {}
+            idx = vj.get("assets") or "1.20"
+            p = os.path.join(ASSETS_DIR, "indexes", f"{idx}.json")
+            if os.path.isfile(p):
+                os.remove(p)
+                removed.append(os.path.basename(p))
+        except Exception:
+            pass
+        # objects 按内容哈希共享，删掉后启动会按需重下；不影响存档/模组/版本 jar
+        obj = os.path.join(ASSETS_DIR, "objects")
+        if os.path.isdir(obj):
+            cnt = 0
+            for root, dirs, files in os.walk(obj, topdown=False):
+                for fn in files:
+                    try:
+                        os.remove(os.path.join(root, fn))
+                        cnt += 1
+                    except OSError:
+                        pass
+                for sub in dirs:
+                    try:
+                        os.rmdir(os.path.join(root, sub))
+                    except OSError:
+                        pass
+            removed.append(f"objects×{cnt}")
+        if d.get("remove_jar") and vid:
+            p = os.path.join(VERSIONS_DIR, vid, f"{vid}.jar")
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                    removed.append(os.path.basename(p))
+                except OSError:
+                    pass
+        log(f"{tr('已清理资源缓存，下次启动会自动重下：')}{', '.join(removed) or '无'}")
+        return jsonify({"ok": True, "removed": removed,
+                        "message": tr("资源缓存已清理，重新启动游戏时会自动补齐。")})
+
+    if action == "java_auto":
+        cfg = load_config()
+        old = cfg.get("java") or ""
+        cfg["java"] = ""
+        save_config(cfg)
+        need = 0
+        try:
+            need = required_java_major(load_version_json(vid)) if vid else 0
+        except Exception:
+            pass
+        exe = find_suitable_java(need) if need else find_suitable_java(17)
+        info = java_info(exe) if exe else {}
+        return jsonify({"ok": True, "old": old, "java": exe or "",
+                        "major": info.get("major") or 0,
+                        "message": (f"{tr('已清除手动 Java 路径，自动选用 Java ')}"
+                                    f"{info.get('major') or '?'}")})
+
+    if action == "fix_ram":
+        try:
+            import psutil
+            total_gb = psutil.virtual_memory().total / (1024 ** 3)
+        except Exception:
+            total_gb = 8.0
+        mb = 4096 if total_gb >= 12 else (3072 if total_gb >= 8 else 2048)
+        cfg = load_config()
+        cfg["ram"] = mb
+        save_config(cfg)
+        return jsonify({"ok": True, "ram": mb,
+                        "message": f"{tr('已把游戏内存设为 ')}{mb // 1024}{tr(' GB，重启游戏后生效')}"})
+
+    return jsonify({"ok": False, "error": tr("未知的修复动作")})
 
 
 @app.route("/api/launcher_meta/sync", methods=["POST"])
