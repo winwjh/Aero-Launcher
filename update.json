@@ -1,0 +1,15 @@
+{
+    "version": "4.0.13",
+    "url": "https://mclauncher-update.pages.dev/dl/AeroLauncher-4.0.13.exe?src=app",
+    "sha256": "f13aecf3427c94bc8ef33361a34f78d571b24ece0a050b4b899a231085438c4a",
+    "notes": "4.0.13：游戏版本页每个版本行新增「存档管理」和「模组管理」入口，模组管理不用再进菜单里找。存档管理一个世界一张大卡片，显示世界缩略图、名字、玩法和占用大小；齿轮可打开所在文件夹或备份存档到 launcher/save_backups，垃圾桶会把整个存档先移到 launcher/save_trash 回收目录，不会直接删掉；顶部可以切换版本、刷新和打开存档目录。",
+    "published": "2027-01-01",
+    "mac_url": "https://mclauncher-update.pages.dev/dl/AeroLauncher-mac-4.0.2.dmg?src=web",
+    "mac_sha256": "5f8c7237207d522bee494ce1eae69d92574cc1c5764afe816ade5c4a7b99cf9e",
+    "mac_size": 50074213,
+    "apk_url": "https://pub-06954548902b4f17a1dc6f687e377f6f.r2.dev/AeroLauncher-android-0.2.5.apk",
+    "apk_sha256": "d4a142e38e20c61b242dd95048b5de16bc5a9d77ea33da684b8bc08d7b86f8d9",
+    "linux_url": "https://mclauncher-update.pages.dev/dl/AeroLauncher-linux-4.0.13?src=web",
+    "linux_sha256": "526677d0e42da1ab512cefc4863d491b8eb57a3ee1e1bbfda949d54ae11ab641",
+    "linux_size": 98329968
+}

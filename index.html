@@ -1,0 +1,1105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aero Launcher — 不折腾的 Minecraft 启动器</title>
+<meta name="description" content="微软账号和外置登录都能用，版本隔离照着 PCL2 做，模组和整合包在启动器里搜完直接装进对应文件夹。Windows 单文件，删掉就算卸载。">
+<link rel="icon" href="assets/logo.png">
+<style>
+  :root{
+    --cream:#faf8f1; --ink:#1b241e; --sub:#5f6c65;
+    --green:#1fa04a; --green-dark:#17853c; --green-soft:#e7f5ec;
+    --line:rgba(30,60,45,.10);
+    --radius:22px;
+    --g-shadow:0 12px 32px -20px rgba(28,40,34,.14),0 1px 2px rgba(28,40,34,.04);
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;overflow-x:hidden;color:var(--ink);
+    font-family:"Microsoft YaHei UI","PingFang SC","Hiragino Sans GB","Helvetica Neue",Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;line-height:1.65;
+    background:
+      radial-gradient(680px 560px at 90% -4%,rgba(143,227,168,.55),transparent 68%),
+      radial-gradient(560px 520px at -8% 22%,rgba(255,213,138,.42),transparent 70%),
+      radial-gradient(640px 560px at 72% 56%,rgba(182,240,212,.36),transparent 72%),
+      radial-gradient(560px 520px at 6% 92%,rgba(207,224,255,.34),transparent 72%),
+      var(--cream);
+    background-attachment:fixed;
+  }
+  a{color:inherit;text-decoration:none}
+  img{max-width:100%;height:auto}
+  .wrap{max-width:1140px;margin:0 auto;padding:0 24px}
+  /* 网格子项默认 min-width:auto，图片会把容器撑宽 → 桌面正常、手机溢出 */
+  .hero-grid>*,.grid>*,.shots>*,.dl-card>*,.log-wrap>*,.repo-grid>*{min-width:0}
+
+  /* ---------- 玻璃表面 ---------- */
+  .glass,.nav,.card,.dl-card,.sponsor-box,.repo,details,.log-details summary,.pill,.btn-ghost,.shot{
+    position:relative;
+    background:linear-gradient(155deg,rgba(255,255,255,.80),rgba(255,255,255,.56) 60%,rgba(255,255,255,.68));
+    -webkit-backdrop-filter:blur(26px) saturate(1.35) brightness(1.04);
+    backdrop-filter:blur(26px) saturate(1.35) brightness(1.04);
+    border:1px solid rgba(255,255,255,.86);
+    box-shadow:
+      inset 0 1px 0 rgba(255,255,255,.98),
+      inset 0 -1px 0 rgba(255,255,255,.55),
+      var(--g-shadow);
+  }
+  .glass::before,.nav::before,.card::before,.dl-card::before,.sponsor-box::before,.repo::before,details::before,.pill::before,.btn-ghost::before,.shot::before{
+    content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;pointer-events:none;
+    background:linear-gradient(140deg,rgba(255,255,255,.98),rgba(255,255,255,0) 30%,rgba(255,255,255,0) 70%,rgba(255,255,255,.55));
+    -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+    -webkit-mask-composite:xor;mask-composite:exclude;
+  }
+
+  /* ---------- 顶栏 ---------- */
+  header{position:sticky;top:0;z-index:50;padding:14px 0 10px;pointer-events:none}
+  header .wrap{pointer-events:auto}
+  .nav{height:64px;border-radius:999px;padding:0 10px 0 18px;display:flex;align-items:center;gap:20px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:16.5px;letter-spacing:.2px;flex:0 0 auto}
+  .brand img{width:30px;height:30px;border-radius:8px;display:block}
+
+  /* 分段圆角 tab */
+  .nav-links{
+    position:relative;display:flex;align-items:center;margin:0 auto;padding:4px;
+    border-radius:999px;background:rgba(236,242,237,.46);
+    border:1px solid rgba(255,255,255,.55);
+    box-shadow:inset 0 2px 5px rgba(24,60,40,.13),inset 0 -1px 0 rgba(255,255,255,.7);
+    -webkit-backdrop-filter:blur(16px) saturate(1.4);backdrop-filter:blur(16px) saturate(1.4);
+    font-size:13.5px;color:var(--sub);
+  }
+  .nav-links a{
+    position:relative;z-index:2;display:block;padding:7px 14px;border-radius:999px;
+    color:#5f6c65;white-space:nowrap;font-weight:600;letter-spacing:.1px;transition:color .25s ease;
+  }
+  .nav-links a:hover{color:var(--ink)}
+  .nav-links a.on{color:#173824;font-weight:800}
+  .seg-thumb{
+    position:absolute;z-index:1;top:4px;bottom:4px;left:0;width:0;border-radius:999px;
+    background:linear-gradient(180deg,#fff 0%,#f4f9f5 100%);
+    box-shadow:
+      inset 0 1px 0 #fff,
+      inset 0 -1px 2px rgba(20,40,30,.07),
+      0 3px 8px -4px rgba(28,40,34,.22),
+      0 0 0 1px rgba(255,255,255,.9);
+    transition:left .32s cubic-bezier(.3,1.15,.4,1),width .32s cubic-bezier(.3,1.15,.4,1);
+  }
+
+  .btn{
+    display:inline-flex;align-items:center;justify-content:center;gap:8px;
+    border-radius:999px;font-weight:700;font-size:14px;padding:11px 22px;
+    transition:.18s ease;white-space:nowrap;
+  }
+  .btn-primary{
+    background:linear-gradient(180deg,#27b25a 0%,var(--green) 55%,var(--green-dark) 100%);
+    color:#fff;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 6px 14px -10px rgba(24,110,54,.42);
+  }
+  .btn-primary:hover{filter:brightness(1.05);transform:translateY(-1px)}
+  .btn-ghost{color:#2f3d34}
+  .btn-ghost:hover{background:linear-gradient(155deg,rgba(255,255,255,.92),rgba(255,255,255,.68));transform:translateY(-1px)}
+  .btn-lg{padding:14px 26px;font-size:15px}
+
+  /* ---------- Hero ---------- */
+  .hero{position:relative;padding:54px 0 16px}
+  .hero .wrap{position:relative;z-index:1}
+  .hero-grid{display:grid;grid-template-columns:1.02fr 1.28fr;gap:44px;align-items:center}
+  .pill{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;padding:6px 14px;border-radius:999px;margin-bottom:18px;color:#4c5a52}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px rgba(31,160,74,.15)}
+  h1{font-size:clamp(30px,4vw,46px);line-height:1.18;margin:0 0 16px;letter-spacing:-.6px}
+  h1 span{color:var(--green)}
+  .lead{font-size:16px;color:var(--sub);margin:0 0 26px;max-width:460px}
+  .cta{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+  .meta{display:flex;gap:18px;flex-wrap:wrap;font-size:12.5px;color:#7d8a83}
+  .meta b{color:#3a473f;font-weight:700}
+
+  .shot{border-radius:20px;overflow:hidden;background:rgba(255,255,255,.72);padding:8px}
+  .shot img{display:block;width:100%;height:auto;border-radius:14px}
+  .hero-shot{transform:perspective(1500px) rotateY(-4deg) rotateX(1.6deg)}
+  .hero-shot:hover{transform:none;transition:.5s ease}
+
+  /* ---------- 通用 section ---------- */
+  section{padding:74px 0}
+  .sec-head{max-width:640px;margin-bottom:34px}
+  .kicker{font-size:12.5px;letter-spacing:2px;color:var(--green);font-weight:800;text-transform:uppercase;margin-bottom:10px}
+  h2{font-size:clamp(24px,3vw,33px);margin:0 0 10px;letter-spacing:-.4px}
+  .sec-head p{color:var(--sub);margin:0;font-size:15px}
+
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .card{border-radius:var(--radius);padding:22px 22px 20px;transition:transform .22s ease,box-shadow .22s ease}
+  .card:hover{transform:translateY(-3px);box-shadow:inset 0 1px 0 rgba(255,255,255,.98),0 16px 34px -20px rgba(28,40,34,.2)}
+  .ico{
+    width:42px;height:42px;border-radius:13px;display:grid;place-items:center;margin-bottom:14px;
+    background:linear-gradient(160deg,rgba(231,245,236,.95),rgba(210,238,220,.6));
+    color:var(--green-dark);border:1px solid rgba(31,160,74,.14);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.9);
+  }
+  .ico svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .card h3{font-size:15.5px;margin:0 0 6px}
+  .card p{margin:0;font-size:13.5px;color:var(--sub)}
+
+  /* ---------- 赞助 ---------- */
+  .sponsor-box{display:flex;gap:28px;align-items:center;flex-wrap:wrap;border-radius:22px;padding:26px 28px}
+  .sponsor-qr{display:flex;flex-direction:column;align-items:center;gap:10px;flex:0 0 auto}
+  .sponsor-qr img{
+    width:240px;height:240px;max-width:min(240px,74vw);border-radius:16px;
+    border:1px solid rgba(255,255,255,.9);background:#fff;display:block;
+    box-shadow:0 8px 20px -14px rgba(28,40,34,.2);
+  }
+  .sponsor-qr-tip{font-size:12.5px;color:var(--sub)}
+  .sponsor-copy{flex:1 1 320px;min-width:0}
+  .sponsor-copy h3{font-size:16px;margin:0 0 8px;color:var(--green-dark)}
+  .sponsor-copy p{margin:0 0 10px;font-size:14px;color:var(--sub);line-height:1.7}
+  .sponsor-copy ul{margin:0 0 12px;padding-left:18px;color:var(--sub);font-size:13.5px;line-height:1.85}
+  .sponsor-copy ul b{color:#3c463f}
+  .sponsor-note{
+    font-size:12.5px;color:#7d8a83;background:rgba(255,255,255,.5);
+    border:1px dashed rgba(30,60,45,.14);border-radius:10px;padding:9px 12px;
+  }
+
+  /* ---------- 开源 ---------- */
+  .repo-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  .repo{display:flex;flex-direction:column;border-radius:var(--radius);padding:24px 26px;transition:transform .22s ease,box-shadow .22s ease}
+  .repo:hover{transform:translateY(-3px);box-shadow:inset 0 1px 0 rgba(255,255,255,.98),0 16px 34px -20px rgba(28,40,34,.2)}
+  .repo-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+  .repo-head svg{width:21px;height:21px;fill:#3c463f;flex:0 0 auto}
+  .repo:hover .repo-head svg{fill:var(--green-dark)}
+  .repo-head h3{margin:0;font-size:16px;letter-spacing:-.2px}
+  .repo p{margin:0;font-size:13.5px;color:var(--sub);line-height:1.75}
+  .repo-path{
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;color:#4f5d55;
+    background:rgba(255,255,255,.55);border:1px dashed rgba(30,60,45,.14);border-radius:9px;
+    padding:8px 11px;margin:14px 0 0;word-break:break-all;
+  }
+  .repo-tags{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  .repo-tags span{
+    font-size:11.5px;font-weight:800;color:var(--green-dark);background:var(--green-soft);
+    border-radius:999px;padding:3px 10px;
+  }
+  .repo-go{margin-top:auto;padding-top:14px;font-size:12.5px;font-weight:800;color:var(--green-dark)}
+  .repo:hover .repo-go{text-decoration:underline}
+
+  /* ---------- 截图带 ---------- */
+  .band{background:rgba(255,255,255,.26);border-top:1px solid rgba(255,255,255,.6);border-bottom:1px solid rgba(255,255,255,.6);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
+  .shots{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  .shots figure{margin:0}
+  .shots figcaption{font-size:12.5px;color:var(--sub);margin-top:10px;text-align:center}
+
+  /* ---------- 下载 ---------- */
+  .dl-card{border-radius:28px;padding:38px;display:grid;grid-template-columns:1.15fr .85fr;gap:34px;align-items:center}
+  .ver-line{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--sub);margin-bottom:8px}
+  .ver-tag{background:var(--green-soft);color:var(--green-dark);font-weight:800;font-size:12px;padding:3px 10px;border-radius:999px}
+  .dl-card h2{margin:0 0 8px}
+  .dl-card p{color:var(--sub);margin:0 0 20px;font-size:14px}
+  .dl-card code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92em;background:rgba(255,255,255,.6);border:1px solid rgba(30,60,45,.08);border-radius:6px;padding:1px 6px}
+  .spec{list-style:none;margin:0;padding:0;font-size:13.5px;color:var(--sub);display:grid;gap:9px}
+  .spec li{display:flex;gap:10px;align-items:flex-start}
+  .spec b{color:#3c463f;font-weight:700}
+  .tick{color:var(--green);font-weight:900}
+
+  /* ---------- 更新日志 ---------- */
+  .log-wrap{display:grid;grid-template-columns:.9fr 1.1fr;gap:44px}
+  .log{border-left:2px solid rgba(30,60,45,.12);margin:0;padding:0 0 0 22px;list-style:none}
+  .log li{position:relative;padding-bottom:22px}
+  .log li::before{
+    content:"";position:absolute;left:-29px;top:7px;width:11px;height:11px;border-radius:50%;
+    background:#fff;border:2px solid var(--green);box-shadow:0 0 0 3px rgba(31,160,74,.10);
+  }
+  .log h4{margin:0 0 4px;font-size:14.5px}
+  .log span{font-size:12px;color:#8b958e;margin-left:8px}
+  .log p{margin:0;font-size:13.5px;color:var(--sub)}
+  .log-details{background:none;border:0;border-radius:0;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none;padding:0;margin:0}
+  .log-details::before{display:none}
+  .log-details summary{
+    display:block;padding:15px 18px;border-radius:14px;color:var(--green);font-size:14px;
+    cursor:pointer;list-style:none;
+  }
+  .log-details summary::-webkit-details-marker{display:none}
+  .log-details[open] summary{margin-bottom:24px}
+
+  /* ---------- 常见问题 ---------- */
+  details{border-radius:16px;padding:16px 20px;margin-bottom:10px}
+  details summary{cursor:pointer;font-weight:700;font-size:14.5px;list-style:none}
+  details summary::-webkit-details-marker{display:none}
+  details summary::after{content:"+";float:right;color:var(--green);font-weight:800}
+  details[open] summary::after{content:"–"}
+  details p{margin:10px 0 0;color:var(--sub);font-size:13.5px}
+
+  footer{border-top:1px solid rgba(255,255,255,.7);padding:28px 0 40px;color:#8b958e;font-size:12.5px}
+  footer .wrap{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+  footer img{width:22px;height:22px;border-radius:7px;opacity:.9}
+
+  .reveal{opacity:0;transform:translateY(14px);transition:.55s cubic-bezier(.22,.8,.3,1)}
+  .reveal.in{opacity:1;transform:none}
+
+  @media (max-width:900px){
+    .hero-grid{grid-template-columns:1fr;gap:30px}
+    .hero-shot{transform:none}
+    .grid{grid-template-columns:1fr 1fr}
+    .shots{grid-template-columns:1fr}
+    .dl-card{grid-template-columns:1fr;padding:26px}
+    .log-wrap{grid-template-columns:1fr;gap:24px}
+    .repo-grid{grid-template-columns:1fr}
+    header{padding:10px 0 8px}
+    .nav{flex-wrap:wrap;height:auto;border-radius:24px;padding:10px 12px;gap:8px 12px}
+    .brand{margin-right:auto}
+    .nav-links{order:3;flex:1 1 100%;width:100%;margin:0;justify-content:flex-start;overflow-x:auto;scrollbar-width:none}
+    .nav-links::-webkit-scrollbar{display:none}
+  }
+  @media (max-width:560px){
+    .grid{grid-template-columns:1fr}
+    section{padding:52px 0}
+    .sponsor-box{padding:22px 18px;gap:20px}
+    .sponsor-qr{flex:1 1 100%;align-items:center}
+    .brand{font-size:15px}
+  }
+
+
+  /* ---------- 液态玻璃光标（纯折射，无模糊） ---------- */
+  html.glass-cursor-on,html.glass-cursor-on *{cursor:none !important}
+  .glass-cursor{
+    position:fixed;left:0;top:0;width:44px;height:44px;border-radius:50%;
+    pointer-events:none;z-index:9999;opacity:0;
+    -webkit-backdrop-filter:url(#lg-cursor-filter);backdrop-filter:url(#lg-cursor-filter);
+    background:radial-gradient(circle at 50% 46%,rgba(255,255,255,.13) 0%,rgba(255,255,255,.07) 55%,rgba(255,255,255,.02) 78%,rgba(255,255,255,.12) 100%);
+    box-shadow:
+      inset 0 1px 1px rgba(255,255,255,.85),
+      inset 0 -2px 4px rgba(255,255,255,.35),
+      inset 0 0 8px rgba(255,255,255,.20),
+      0 2px 7px -2px rgba(20,40,30,.16);
+    border:1px solid rgba(255,255,255,.82);
+    transition:opacity .18s ease;
+    will-change:transform;
+    transform:translate3d(-300px,-300px,0);
+  }
+  .glass-cursor.on{opacity:1}
+  .glass-cursor::before{
+    content:"";position:absolute;inset:-1px;border-radius:50%;pointer-events:none;
+    background:conic-gradient(from 190deg,rgba(255,255,255,0) 0deg,rgba(255,255,255,.95) 38deg,rgba(255,255,255,.35) 72deg,rgba(255,255,255,0) 110deg,rgba(255,255,255,0) 250deg,rgba(255,255,255,.55) 290deg,rgba(255,255,255,0) 330deg);
+    -webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 1.6px),#000 calc(100% - 1px));
+            mask:radial-gradient(farthest-side,transparent calc(100% - 1.6px),#000 calc(100% - 1px));
+  }
+  @media (hover:none),(pointer:coarse){.glass-cursor{display:none}}
+
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <filter id="lg-cursor-filter" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+    <feImage id="lg-cursor-map" x="0" y="0" width="44" height="44" preserveAspectRatio="none" result="map"/>
+    <feDisplacementMap in="SourceGraphic" in2="map" scale="46" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+</defs></svg>
+<div class="glass-cursor" id="glass-cursor" aria-hidden="true"></div>
+
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#top"><img src="assets/logo.png" alt="Aero Launcher">Aero Launcher</a>
+    <nav class="nav-links" id="seg" aria-label="页面导航">
+      <span class="seg-thumb" id="seg-thumb" aria-hidden="true"></span>
+      <a href="#features" class="on">功能</a>
+      <a href="#shots">界面</a>
+      <a href="#download">下载</a>
+      <a href="#changelog">更新日志</a>
+      <a href="#opensource">开源</a>
+      <a href="#faq">常见问题</a>
+      <a href="#sponsor">赞助</a>
+    </nav>
+    <a class="btn btn-primary" href="#download">立即下载</a>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div>
+        <div class="pill"><span class="dot"></span><span>v<b id="hero-ver">4.0.13</b> · Windows 10/11 · 安卓可玩</span></div>
+        <h1>不折腾的<br><span>Minecraft 启动器</span></h1>
+        <p class="lead">微软账号能登，外置登录也行。版本隔离照着 PCL2 的样子做的，一个版本装崩了不牵连别的。模组和整合包在启动器里搜完直接装进对应文件夹，不用自己去网页下 jar。</p>
+        <div class="cta">
+          <a class="btn btn-primary btn-lg" id="dl-btn" href="https://mclauncher-update.pages.dev/dl/AeroLauncher-4.0.13.exe?src=web">下载 Windows 版</a>
+          <a class="btn btn-ghost btn-lg" href="#features">看看都有啥</a>
+        </div>
+        <div class="meta">
+          <span><b>单文件</b> 免安装</span>
+          <span><b>约 50 MB</b></span>
+          <span>有新版会提醒</span>
+        </div>
+      </div>
+      <div>
+        <div class="shot hero-shot"><img src="assets/shot-download.png" alt="Aero Launcher 下载页面"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div class="kicker">Features</div>
+        <h2>该有的都在这儿</h2>
+        <p>没什么新概念，都是开游戏前后真会用到的那些。</p>
+      </div>
+      <div class="grid">
+        <div class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
+          <h3>开服务器</h3>
+          <p>原版服务端下在自己电脑上，选个内存点开。关掉启动器，服务器跟着关。朋友要连进来，路由器支持 UPnP 就自动映射，没公网 IP 也能走 P2P 打洞直连。</p>
+        </div>
+        <div class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></div>
+          <h3>微软正版登录</h3>
+          <p>走微软官方的设备码登录，会弹个浏览器让你输一次码。进正版服不会掉线，令牌到期自己续。</p>
+        </div>
+        <div class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></div>
+          <h3>第三方外置登录</h3>
+          <p>内置 authlib-injector。LittleSkin、Blessing Skin 这类 Yggdrasil 服务，填个地址就能登。</p>
+        </div>
+        <div class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h7"/><circle cx="18" cy="17" r="3"/></svg></div>
+          <h3>版本隔离</h3>
+          <p>每个版本有自己的存档、模组、光影和配置。哪个版本装崩了，别的照常进。目录结构照着 PCL2 排的，两边可以直接互相认。</p>
+        </div>
+        <div class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 20h16"/></svg></div>
+          <h3>资源中心</h3>
+          <p>模组、整合包、光影、材质包在一个页面里搜，来源是 Modrinth 和 CurseForge。点安装会直接落到当前版本对应的文件夹，不用手动搬。</p>
+        </div>
+        <div class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3l2.6 5.6 6 .8-4.4 4.2 1.1 6-5.3-3-5.3 3 1.1-6L3.4 9.4l6-.8L12 3z"/></svg></div>
+          <h3>装加载器</h3>
+          <p>Forge、NeoForge、Fabric、OptiFine 挑一个版本点安装。原版还没装的话，会先帮你补上再装加载器。</p>
+        </div>
+        <div class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2.2"/><circle cx="19" cy="6" r="2.2"/><path d="M6.8 7.4l3.4 3.1M17.2 7.4l-3.4 3.1"/></svg></div>
+          <h3>P2P 打洞直连</h3>
+          <p>联机不用公网 IP，也不用租服务器。开个房间，把邀请码发给朋友就行；能直连就直连，打不通才走中转。</p>
+        </div>
+        <div class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 11-2.35-5.65"/><path d="M20 4v4.5h-4.5"/></svg></div>
+          <h3>自动更新</h3>
+          <p>启动的时候顺手查一下有没有新版，有就弹窗问你要不要更。下完自己替换、自己重开，不用再回网站找包。</p>
+        </div>
+        <div class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg></div>
+          <h3>Java 自动检测</h3>
+          <p>先扫一遍机器上装过的 Java，挑版本最接近那个来用。一个都没有就自己去下；下回来的版本对不上，会换别的源再试。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="shots">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div class="kicker">Screenshots</div>
+        <h2>长这样</h2>
+        <p>图标栏在左边，右边全是圆角卡片。下载的时候切到哪个页面，进度都还挂在右下角。</p>
+      </div>
+      <div class="shots">
+        <figure class="reveal">
+          <div class="shot"><img src="assets/shot-accounts.png" alt="账户页面"></div>
+          <figcaption>账户页：微软、外置、离线，三种登录放一起</figcaption>
+        </figure>
+        <figure class="reveal">
+          <div class="shot"><img src="assets/shot-theme.png" alt="自定义外观"></div>
+          <figcaption>设置页：Java、内存、语言、外观，改完不用重启</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="download">
+    <div class="wrap">
+      <div class="dl-card reveal">
+        <div>
+          <div class="ver-line">
+            <span class="ver-tag">最新版 v<span id="dl-ver">4.0.13</span></span>
+            <span id="dl-date">2027-01-01 发布</span>
+          </div>
+          <h2>下载</h2>
+          <p id="dl-note">Windows 10 / 11，64 位。就一个 exe，双击就跑；头一次启动会在旁边建一个 .minecraft 文件夹。macOS 版是 Apple Silicon（M 系列）专用，打开 dmg 把 AeroLauncher 拖进「应用程序」；未做苹果公证，首次打开请右键 → 打开。Linux 版是 x86-64 单文件，下载后 <code>chmod +x AeroLauncher-linux-4.0.13 &amp;&amp; ./AeroLauncher-linux-4.0.13</code> 运行，需要图形桌面环境。</p>
+          <p id="dl-notes" style="display:none;background:rgba(255,255,255,.55);border:1px dashed rgba(30,60,45,.14);border-radius:12px;padding:10px 14px;font-size:13px;color:#5b665f"></p>
+          <div class="cta" style="margin-bottom:14px">
+            <a class="btn btn-primary btn-lg" id="dl-win" href="https://mclauncher-update.pages.dev/dl/AeroLauncher-4.0.13.exe?src=web">Windows 版 · 约 50 MB</a>
+            <a class="btn btn-ghost btn-lg" id="dl-apk" href="#" style="display:none">安卓版 · 能玩 Java 版</a>
+            <a class="btn btn-ghost btn-lg" id="dl-mac" href="https://mclauncher-update.pages.dev/dl/AeroLauncher-mac-4.0.2.dmg?src=web" style="display:none">macOS 版 · M 系列芯片</a>
+            <a class="btn btn-ghost btn-lg" id="dl-linux" href="#" style="display:none">Linux 版 · x64</a>
+          </div>
+          <div class="meta"><span>有 SHA256 可校验</span><span>不写注册表</span></div>
+          <p style="font-size:12.5px;color:var(--sub);margin:12px 0 0;line-height:1.7">
+            安卓版用的是原生运行内核，能直接跑 Java 版。要求 <b>Android 8.0 以上</b> 且是 <b>arm64</b> 机型，老的 32 位机器装不上；
+            内核在 <a href="https://github.com/PojavLauncherTeam/PojavLauncher" style="color:var(--green-dark)" target="_blank" rel="noopener">PojavLauncher</a>
+            和 <a href="https://github.com/ZalithLauncher/ZalithLauncher" style="color:var(--green-dark)" target="_blank" rel="noopener">Zalith Launcher</a>
+            基础上改的，按 GPLv3 开源。
+          </p>
+        </div>
+        <ul class="spec">
+          <li><span class="tick">✓</span><span><b>Java</b>：机器上有 17 或 21 就能用，没有的话它自己去下</span></li>
+          <li><span class="tick">✓</span><span><b>下载源</b>：默认 BMCLAPI，挂了自动换回官方</span></li>
+          <li><span class="tick">✓</span><span><b>数据位置</b>：都在 exe 旁边的 .minecraft 里，整个删掉就算卸载</span></li>
+          <li><span class="tick">✓</span><span><b>更新</b>：启动时查一次，有新版会问你，替完自己重开</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="changelog">
+    <div class="wrap log-wrap">
+      <div class="sec-head reveal" style="margin-bottom:0">
+        <div class="kicker">Changelog</div>
+        <h2>更新日志</h2>
+        <p>发一版记一条。装了启动器的话，有新版它会自己弹出来问。</p>
+      </div>
+                              <details class="log-details reveal">
+                              <summary>点击展开全部 88 条更新记录</summary>
+                              <ul class="log">
+        <li>
+          <h4>v4.0.13 · 存档管理上线，模组入口挪到版本行<span>2027-01-01</span></h4>
+          <p>游戏版本页每个版本行多了两个按钮：存档管理、模组管理。以前模组管理要进「···」菜单里找，现在点一下直接定位到这个版本；存档管理是新的。</p>
+          <p>存档管理里一个世界一张大卡片：上面是世界缩略图，下面是世界名、玩法（生存 / 创造 / 冒险 / 旁观 / 极限）、版本与占用大小；齿轮可以打开这个存档的文件夹或备份一份到 launcher/save_backups，垃圾桶会先确认再把整个存档移到 launcher/save_trash，不会直接删掉。顶部能切换版本、刷新、打开存档目录。</p>
+        </li>
+        <li>
+          <h4>v4.0.12 · 崩溃分析重做，能直接点修复<span>2026-12-26</span></h4>
+          <p>崩溃分析不再按固定顺序猜第一条，而是从崩溃报告里挑出 Description 和被 Caused by 指到的真正报错行，再按位置给证据打分，堆栈里的无关词不会再盖过原因。</p>
+          <p>新增了资源/贴图缺失、运行库缺失、缺前置 Mod 等定位，弹窗会直接列出「定位到的关键点」，并尽量点出缺的是哪个前置 Mod、当前 Java 和需要的 Java 版本。能自动处理的附带一键修复按钮：重下资源文件、自动选 Java、调整内存，只动缓存和设置，不碰存档和模组。弹窗也跟上了暗黑模式。</p>
+        </li>
+        <li>
+          <h4>v4.0.11 · 玻璃模式下文字更清楚<span>2026-12-19</span></h4>
+          <p>修了磨砂玻璃的两个问题：一是左侧导航栏之前透出的是清晰壁纸、没虚化，现在跟面板块一致了；二是壁纸颜色比较亮艳时，面板会透出太多亮色，浅色/深色文字都发虚看不清，现在把玻璃底下的壁纸压成低对比的雾面，资源列表、设置、版本这些页面的文字都清楚了。壁纸本身在面板外仍然是清晰的。</p>
+        </li>
+        <li>
+          <h4>v4.0.10 · 修复取消下载<span>2026-12-16</span></h4>
+          <p>修复了一个取消下载不生效的问题：点下载列表里某一行的叉号后，负责实际下载的并发线程现在也会立刻停下，不再出现"点了取消还在继续下载"的情况。</p>
+        </li>
+        <li>
+          <h4>v4.0.9 · 左侧栏也虚化<span>2026-12-16</span></h4>
+          <p>磨砂玻璃现在连左侧导航栏也一起虚化了：开启后左侧栏透出的是虚化后的壁纸，和各个面板方块一致，不再透出清晰背景。关掉磨砂玻璃依然是原来的实色界面。</p>
+        </li>
+        <li>
+          <h4>v4.0.8 · 磨砂玻璃改成只虚化面板<span>2026-12-15</span></h4>
+          <p>上一版的磨砂玻璃是把整张壁纸糊掉，这版改成真正的毛玻璃：壁纸保持清晰，只有那些面板方块（卡片、版本列表、分组条等）内部透出自己背后那块虚化壁纸，并带上你设置的主题色。滚动、换页都会跟着方块走；左侧栏仍透出背景。在 设置 → 外观 → 磨砂玻璃面板 里开关，关闭后保持原来的清晰壁纸和实色界面。</p>
+        </li>
+        <li>
+          <h4>v4.0.7 · 壁纸磨砂玻璃面板<span>2026-12-15</span></h4>
+          <p>设置背景图片后可以开启磨砂玻璃：壁纸会被虚化，各个面板变成半透明玻璃透出壁纸，玻璃颜色跟随你设置的主题色，左侧栏也会透出背景。在 设置 → 外观 → 磨砂玻璃面板 里开关，关闭则保持原来的实色界面。</p>
+        </li>
+        <li>
+          <h4>v4.0.6 · 关于页与彩蛋<span>2026-12-13</span></h4>
+          <p>双击左上角的 Aero Launcher 图标打开关于页：能看到版本信息，底下可以填一个自定义名称，填了会显示在标题上并记住。在关于页里按住图标 3 秒不放，会出现一个彩蛋——绿色线条一笔一笔把启动器的六边形图标画出来，点任意处关闭。</p>
+        </li>
+        <li>
+          <h4>v4.0.5 · Java 下载换国内高速源<span>2026-12-13</span></h4>
+          <p>之前自动下载 Java 走清华镜像，现在镜像拒绝访问，就落到官方接口转去 GitHub，国内经常几百 KB/s、要等好几分钟。现在优先从华为云镜像下载整包，实测 185 MB 约 27 秒下完并解压好；仍支持断点分段和取消。Java 8 这类华为云没有的版本走 Mojang 国内镜像，最差才回退官方源。</p>
+        </li>
+        <li>
+          <h4>v4.0.4 · Mod 依赖与冲突检查<span>2026-12-13</span></h4>
+          <p>模组管理页新增「检查依赖」，能查出缺少的前置、互相冲突的 Mod、重复安装的 Mod、平台不符（Fabric/Forge 混装），以及前置被禁用、版本可能偏低。启动游戏前会自动扫一遍，发现可能导致进不去游戏的问题会提示一次，但不会拦着不让你启动。</p>
+        </li>
+        <li>
+          <h4>v4.0.3 · 版本列表加载不出来会自动换源<span>2026-12-12</span></h4>
+          <p>BMCLAPI 会把下载请求转到随机节点，某个节点挂掉时首页版本列表就整页显示「加载失败」。现在这种情况会自动换到官方源重试；所有源都连不上时才退回上次缓存，实在没有缓存会给出明确的中文提示。</p>
+        </li>
+        <li>
+          <h4>v4.0.2 · CurseForge Key 填错会直接告诉你怎么改<span>2026-12-11</span></h4>
+          <p>启动器现在会认得出「作者令牌」和格式不对的 Key，粘进来就提示你要去 console.curseforge.com 申请 $2a$10$ 开头的那串，不再只是笼统报 401/403。设置页和资源中心的申请引导也改成了现行流程：提交申请、人工审核、邮件发 Key。</p>
+          <p>同一版本开始提供 macOS 版，Apple Silicon（M 系列）专用，在下载区可以直接选。</p>
+        </li>
+        <li>
+          <h4>v4.0.1 · 修好暗黑模式看不清和切回浅色卡片变黑<span>2026-12-11</span></h4>
+          <p>有两位用户反馈同一个问题：切到暗黑后左侧导航图标还是深灰色，几乎和背景融在一起；从暗黑切回浅色时，设置等页面的卡片又一直是深色，字也跟着发灰。</p>
+          <p>原因是矢量图标画出来后颜色就固定了，QSS 管不到；主题刷新时又误把主窗口整份样式当普通控件样式存起来，切回来时写回了旧深色。现在图标会随明暗重新绘制，次级文字也提亮了一档，来回切换不会再留下另一套配色。</p>
+        </li>
+        <li>
+          <h4>v4.0.0 · 暗黑模式、皮肤披风、下载更好选<span>2026-12-11</span></h4>
+          <p>第一次大版本更新。设置里的外观多了一个配色模式：浅色、暗黑、跟随系统。切换即时生效，不用重启；选「跟随系统」的话，Windows 切深色浅色启动器会自己跟着变。整个界面按明暗两套配色重新调过，不只是把背景刷黑。</p>
+          <p>皮肤库又加了一批原版风格的 3D 皮肤和 11 款披风，其中 15 款皮肤自带披风。预览里能直接看到披风在身后的效果，拖动照旧能转；选好后离线账户进 1.9～26.3 的游戏就能穿上，正版和第三方登录不受影响。</p>
+          <p>资源中心列出的前置 mod 现在可以直接点了，点一下跳到启动器内的下载页，不用自己去搜。下载模组或其他资源时，如果同一个游戏版本（比如两个 26.3 Forge）有好几个候选，会先弹窗让你挑，不会闷头装错那个。</p>
+        </li>
+        <li>
+          <h4>v3.4.72 · 修复离线皮肤导致游戏启动失败<span>2026-12-08</span></h4>
+          <p>上一版把本地皮肤认证服务地址写死成 8848，但桌面启动器实际用的是别的端口，结果游戏一启动就被皮肤注入拦住、进不去。现在认证服务会跟随启动器实际端口，并在注入前先探测能否连通：连不上就跳过皮肤、用默认皮肤正常进游戏，不会再因为皮肤耽误启动。</p>
+        </li>
+        <li>
+          <h4>v3.4.71 · 离线皮肤真正进游戏：只给离线账户用<span>2026-12-08</span></h4>
+          <p>皮肤库现在只认离线账户，切换账户里只列离线角色；正版和第三方登录不会再走这套换肤。当前选中的游戏版本不在 1.9～26.3 时，换肤按钮会禁用并说明原因。</p>
+          <p>换好的皮肤不再只是存在启动器里。启动支持范围内的版本时，启动器会在本机开一个认证服务，把皮肤贴图交给游戏客户端，离线账户进游戏就能看到自己换的皮肤；多人联机下其他玩家是否看得见，仍取决于服务器是否同步离线皮肤。</p>
+        </li>
+        <li>
+          <h4>v3.4.70 · 皮肤库上线，换皮肤不用再翻网页<span>2026-12-07</span></h4>
+          <p>左侧用户图标旁边多了一个我的世界小人按钮，点进去就是皮肤库。左边是当前账户的 3D 皮肤预览，按住拖动可以旋转；预览下面有「编辑皮肤」和「切换账户」，想给谁换就先切到谁。</p>
+          <p>右边按幻想、科幻、自然、可爱、经典分好类，内置了一批 64×64 的原版风格皮肤，点一下就套到选中的账户。也可以用自己的 PNG 皮肤文件，导入后正版账户会同步到微软皮肤，离线和外置登录账户会存在本地。</p>
+        </li>
+        <li>
+          <h4>v3.4.69 · 整合包变成独立游戏本体，不再是原版的副包<span>2026-12-06</span></h4>
+          <p>以前装整合包，启动器只建一个指向原版/加载器的薄壳，版本列表里看着像挂在原版下面。现在装完直接展开成完整版本：加载器配置合进自己的 json，客户端 jar 复制到自己的目录，继承关系去掉，原版删掉它照样能启动。</p>
+          <p>已经装好的整合包不用重装，启动时会自动整理一次，实例名字、存档和 mods 都留在原地。另外修掉删除原版时误报「有别的版本依赖它」的提示。</p>
+        </li>
+        <li>
+          <h4>v3.4.68 · 下载提速：连接池复用，不再每个文件重新握手<span>2026-12-05</span></h4>
+          <p>有人反馈下载还是慢。查下来根因不在镜像限速——BMCLAPI 32 并发实测全部正常。真正的问题是启动器每个下载请求都是独立的，一个整合包 7000 多个资源小文件，等于要重新握手 7000 多次，时间全耗在建立连接上。</p>
+          <p>现在改成全局复用连接池，同一批下载里的连接反复使用，握手只做一次；资源文件并发同时从 8 提到 16。本地实测 100 个小文件快了 4.5 倍，真实网络（每次要 DNS + TLS）收益更大。顺手修掉分段下载后会残留临时文件的问题。</p>
+        </li>
+        <li>
+          <h4>v3.4.67 · 修好「点了取消游戏还是照常启动」<span>2026-12-05</span></h4>
+          <p>有人反馈启动中点球取消，球收起了，游戏却照样弹出来，只能再开一次启动器重新启动。查下来是取消时只结束了启动器拿到的那个 Java 包装器进程，真正的游戏在它派生出来的子进程里，父进程一死子进程反而被系统接管、继续把游戏开起来。</p>
+          <p>现在取消会沿着进程树把子子孙孙一起结束，顺序是先子后父，不会漏。实测用一个父进程带一个子进程的真实结构验证过：两个进程都被干净终止。</p>
+        </li>
+        <li>
+          <h4>v3.4.66 · 修好「进了游戏球还转」<span>2026-12-04</span></h4>
+          <p>有人反馈游戏都进到主界面了，启动球还挂在"正在等待游戏窗口"。查下来是启动器拿到的是 Java 包装器进程，真正的游戏窗口在它派生出来的子进程上，原来的检测只盯着启动器拿到的那个进程，自然一直找不到。</p>
+          <p>现在会沿着进程树把子进程一起查，窗口在哪个进程上都能发现；同时游戏日志里出现"声音引擎已启动"这类标志也算数，两条路任一命中就收球。两种情况都不会再让球一直转。</p>
+        </li>
+        <li>
+          <h4>v3.4.65 · 启动球要等游戏窗口真正弹出来才结束<span>2026-12-04</span></h4>
+          <p>上一版启动球在进程刚创建就切成"已启动"收起了，可这时候游戏窗口还没出来，中间那段加载时间界面上反而什么都没有。现在改成检测到游戏窗口真的弹出来才算启动完成：窗口出来之前球一直在，外圈进度从 96% 慢慢往前走，提示"正在等待游戏窗口"。</p>
+          <p>等待期间点球照样能取消（会把刚起来的游戏进程一起停掉）；如果进程秒退或启动失败，球也会正常收起，不会谎报"游戏已启动"。最多等 3 分钟兜底。</p>
+        </li>
+        <li>
+          <h4>v3.4.64 · 启动游戏时能看见进度，也能中途取消<span>2026-12-04</span></h4>
+          <p>以前点「启动游戏」，在进程真正起来之前界面上什么都没有——检查版本、补依赖、下载 Java 这段时间只能干等。现在左下角会冒出一个启动球，外圈是环形进度，中间是启动图标和百分比，鼠标移上去能看到当前卡在哪一步（读配置、检查文件、下载 Java、准备环境）。</p>
+          <p>启动球点一下就能取消，下载依赖和 Java 途中也能立刻停下来。启动成功后会亮一下绿色对勾再收起；取消则显示红叉。取消不会留下没下完的残包。</p>
+        </li>
+        <li>
+          <h4>v3.4.63 · 修掉正常游戏也弹崩溃分析的问题<span>2026-12-02</span></h4>
+          <p>之前有次游戏崩溃后，再启动一个完全正常的版本，还会接着弹崩溃分析。原因是崩溃记录一直留在状态里，每次点「启动游戏」又把去重标记清空，旧记录就被当成新崩溃弹了一遍。</p>
+          <p>现在每次启动新版本都会先清掉上次的崩溃记录，弹过一次也会通知后端删掉。另外光凭退出码非 0 就算崩溃也不靠谱——手动关游戏、进程被结束都可能非 0。现在还要在本次启动的游戏日志里找到明确的崩溃字样，或者本次新生成的崩溃报告，才会弹窗；上次留下的旧报告不算。</p>
+        </li>
+        <li>
+          <h4>v3.4.62 · Java 下载换成整包，不再磨几百个小文件<span>2026-12-02</span></h4>
+          <p>Java 一直慢，根源不是网速：Mojang 把一个 Java 拆成 403 个零散文件，启动器得挨个发请求，光握手就耗掉大半时间。现在改成直接下 Adoptium 的整包，一个四十多兆的压缩文件，切成八段并发拉，下完一次解压。国内走清华镜像，实测镜像支持分段；整包下载失败才退回原来的方式。</p>
+          <p>顺带修了一个镜像相关的错误：之前走国内镜像时仍按官方源开八个连接，公益镜像会限流，触发后要等待重试，越等越慢。现在按实际下载地址判断连接数。</p>
+        </li>
+        <li>
+          <h4>v3.4.61 · 游戏一崩就自动弹分析<span>2026-12-01</span></h4>
+          <p>之前游戏崩溃经常没反应：检测要等启动后 12 秒才开始、只盯一分钟多，就算查到了也只弹个一闪而过的小提示，得手动点一下才看得到原因。现在改成看游戏进程的退出码——只要不是正常退出，立刻抓最近这一条崩溃报告（没有报告就用游戏日志尾部），直接弹出分析窗口，告诉你为什么崩、怎么修，不用再点任何东西。</p>
+          <p>一次崩溃只弹一次，不会反复打断；正常关游戏不会弹。</p>
+        </li>
+        <li>
+          <h4>v3.4.60 · 大文件多线程下载<span>2026-11-28</span></h4>
+          <p>Java 运行时里最占时间的其实就一两个大文件，比如 lib/modules 有 55 MB，之前单连接慢慢磨。现在超过 4 MB 的文件会切开并发拉：官方源 8 个连接，国内镜像控制在 3 个——镜像有请求频率限制，拉太凶会被 429 掐掉，得不偿失。每段下载带退避重试，下载完整体校验 sha1；镜像不支持断点分段时自动退回原来的单连接方式，不会因为新逻辑装不上。</p>
+        </li>
+        <li>
+          <h4>v3.4.59 · 版本列表秒开<span>2026-11-27</span></h4>
+          <p>打开「游戏版本」页要等两三秒才出列表，因为每次都重新拉一遍官方版本清单——九百多个版本的元数据，国内镜像拉一次就要两三秒。现在把清单缓存在本地，六小时内直接读缓存，实测从 2.3 秒降到 0.02 秒；缓存过期后重新拉，网络不通时也先用旧缓存顶着，不会再卡在列表上。</p>
+        </li>
+        <li>
+          <h4>v3.4.58 · 下载走国内镜像，游戏和 Java 都快了<span>2026-11-27</span></h4>
+          <p>修了下载慢的问题。之前装版本时确实走的国内镜像，但每次启动游戏补齐文件、还有自动下载 Java 的时候，有两处又绕回了 Mojang 官方源——国内连得上，就是慢，而且因为它没失败，切换镜像的逻辑一直不触发，只能干等着。现在这两处也固定走 BMCLAPI 国内镜像，和装版本保持一致。</p>
+          <p>顺带把镜像默认值统一了：不特意改设置就是国内镜像，版本列表、补文件、Java 下载都按这个来；下载 Java 时先试镜像，不行再退回官方源。</p>
+        </li>
+        <li>
+          <h4>v3.4.57 · 前置模组现在会自己冒出来<span>2026-11-21</span></h4>
+          <p>装光影最烦的一步，是装完进游戏才发现少了前置：Iris 要 Sodium，一堆小模组要 Fabric API，缺一个就直接崩，还得自己回搜索结果里一个个翻。现在展开某个版本的文件列表，上面会先摆一块「前置资源」，把这一组文件要装的前置直接列出来，图标、简介、下载量都带着。文件行后面也标了「N 项前置」，一眼能看出还差几个。</p>
+          <p>数据取的是 Modrinth 和 CurseForge 各自的依赖字段，只算必装的那种，可选的兼容补丁不会混进来。CurseForge 那边是一次批量查的，文件再多也不会一个个慢慢拉。</p>
+        </li>
+        <li>
+          <h4>v3.4.56 · CurseForge 的 Key 现在当场就能填完<span>2026-11-16</span></h4>
+          <p>把「来源」切成 CurseForge 但还没配 Key，以前只会甩一行红字让你去设置里找。现在结果区直接摊开一张卡：说明白为什么必须自己申请一把（CurseForge 不开放匿名搜索，Key 绑在申请人账号上，启动器没法替你申请），旁边就是「去申请」和输入框，粘进去点「保存并验证」，验证通过立刻接着搜，一次都不用离开当前页。</p>
+          <p>设置页那个按钮也改成「保存并验证」了：Key 是错的、还在审核、被限流、网络不通，会分别告诉你具体是哪种，不会再把一把坏 Key 存下来等到搜的时候才爆。顺手修了个竞态——连着点两次搜索时，先发出去的那个请求如果回得晚，会把新结果盖掉，现在迟到的回包直接丢掉；列表右侧的来源标签也不会再一律写成 Modrinth。</p>
+        </li>
+        <li>
+          <h4>v3.4.55 · 自动找 Java，不用你操心<span>2026-11-16</span></h4>
+          <p>点启动前不用再想「Java 装哪了」。设置页打开就能看见本机所有 Java —— 版本号、发行方、位数、路径一列排开，自动选中的那个挂着绿色「自动选用」。挑法是最接近的优先：要 17 就用 17，不会拿 25 硬顶老版本；同版本优先启动器自带的运行时，最稳。一个都不合适就当场下载对应版本，装在自己目录里，不动系统环境。</p>
+          <p>顺手修了两个老毛病：以前只翻 Program Files 里那几个厂商目录，注册表和 PCL2/HMCL/官方启动器自带的 Java 都看不见，现在都扫。javaw.exe 探测以前永远读到 0 版本（GUI 版不吐 -version），改成用同目录的 java.exe 读，装没装一眼就知道。列表还能「重新扫描」，缺版本可以直接下载 Java 8 / 17 / 21；手动填的路径仍然优先，写错了会明确告诉你路径不存在，而不是启动到一半炸掉。</p>
+        </li>
+        <li>
+          <h4>v3.4.54 · 接入 CurseForge<span>2026-11-14</span></h4>
+          <p>资源中心的「来源」多了 CurseForge。模组、整合包、资源包、光影包、数据包都能搜，Modrinth 搜不到的冷门整合包现在是另一条路。</p>
+          <p>整合包安装改成自动识别两种格式：Modrinth 的 .mrpack 和 CurseForge 的 manifest 包，本地文件导入也一起支持。CurseForge 包里的文件会按项目类别自动归位——模组进 mods、资源包进 resourcepacks、光影进 shaderpacks、数据包进 datapacks，不再一股脑全塞 mods。用之前去「设置」填一个 CurseForge API Key，developer.curseforge.com 注册后免费申请，旁边有按钮直达。</p>
+        </li>
+        <li>
+          <h4>v3.4.53 · 版本页直接导入整合包<span>2026-11-14</span></h4>
+          <p>「游戏版本」页顶部新增「导入整合包…」：选一个本地的 .mrpack / .zip 整合包文件，装好就是一个带 Mod、带配置的新版本，进度照旧看右下角的小球，装完版本列表自动多出来。朋友发你的整合包、自己留的备份包，都不用再绕去资源中心，拖进来就能玩。</p>
+        </li>
+        <li>
+          <h4>v3.4.52 · 模组管理收进版本里<span>2026-11-14</span></h4>
+          <p>侧栏不再单独占一格。想管哪个版本的 Mod，就在「游戏版本」页点那一行的「···」→「模组管理…」，进去就是这个版本的 Mod 列表，版本已替你选好。模组页左上角多了个返回箭头，一键回版本列表；侧栏的选中状态挂在「游戏版本」上，不再是那种点进去谁都没亮的孤立页面。列表本身没变：图标、分类标签、简介、绿色「↑ 新版本」、「一键更新」都还在。</p>
+        </li>
+        <li>
+          <h4>v3.4.51 · 版本列表里直接进模组管理<span>2026-11-14</span></h4>
+          <p>游戏版本页每个版本右侧的「···」菜单里新增了「模组管理…」。点它就直接跳到这个版本的 Mod 列表，版本已经替你选好，不用再进侧栏重新挑一遍——装了好几个不同加载器的整合包时，正好省掉最容易点错的那一步。原来的「导入 Mod…」和「检查 Mod 更新」都还在，只是现在多了一条更顺手的路。</p>
+        </li>
+        <li>
+          <h4>v3.4.50 · 新页面：模组管理（删 Mod、更新 Mod）<span>2026-11-13</span></h4>
+          <p>侧栏新增拼图图标。选好版本就能看到 mods 文件夹里的全部 Mod：各自的图标、名称、文件名、版本、分类标签和一句简介一目了然，搜索框可以按名称 / 描述 / 标签过滤，右上角「可更新 (7)」一点只剩能升的。鼠标移到某一行，右边会冒出四个按钮——详情、打开 mods 文件夹、禁用（把文件名改成 .jar.disabled，和 PCL2 一样，随时能启用回来）、删除（先挪进 launcher/mod_trash，后悔了还能捞回来）。启动器会自动拿 Modrinth 比一遍版本，能升的行在版本号后面挂一个绿色「↑ 新版本」，点一下就换成新版；「一键更新」可以整批升，勾选后还能批量启用 / 禁用 / 删除。查到的信息缓存 6 小时，第二次打开秒出；顺带把没装版本时的空页面补上了提示。</p>
+        </li>
+        <li>
+          <h4>v3.4.49 · 新页面：模组管理（删 Mod、更新 Mod）<span>2026-11-13</span></h4>
+          <p>侧栏新增拼图图标。选好版本就能看到 mods 文件夹里的全部 Mod：各自的图标、名称、文件名、版本、分类标签和一句简介一目了然，搜索框可以按名称 / 描述 / 标签过滤，右上角「可更新 (7)」一点只剩能升的。鼠标移到某一行，右边会冒出四个按钮——详情、打开 mods 文件夹、禁用（把文件名改成 .jar.disabled，和 PCL2 一样，随时能启用回来）、删除（先挪进 launcher/mod_trash，后悔了还能捞回来）。启动器会自动拿 Modrinth 比一遍版本，能升的行在版本号后面挂一个绿色「↑ 新版本」，点一下就换成新版；「一键更新」可以整批升，勾选后还能批量启用 / 禁用 / 删除。查到的信息缓存 6 小时，第二次打开秒出。</p>
+        </li>
+        <li>
+          <h4>v3.4.48 · 新增「资讯」页：官方版本动态 + 正版入口<span>2026-11-12</span></h4>
+          <p>侧栏多了个报纸图标。进去能看到官方最新正式版和最新快照（版本号、发布日期），下面一条是最近十个版本的列表，所有条目点一下就用系统浏览器打开对应的官网更新日志，不在启动器里塞浏览器内核，安装包也不会变大。底部还有两块：官方影片（跳 Mojang 官方频道）和购买正版（跳官网商店 Java &amp; 基岩版购买页）。数据来自 Mojang 官方版本清单，缓存三十分钟，断网时显示上次缓存并提示；中文界面走 minecraft.net 中文站链接。</p>
+        </li>
+        <li>
+          <h4>v3.4.47 · 修复：模组加载器的游戏起不来<span>2026-11-12</span></h4>
+          <p>3.4.44 整理版本目录时有个合并 bug：LWJGL、jtracy 这类「主 jar + 各平台 natives」的库被误当成同一个，主 jar 被 natives 顶掉，结果 Fabric 加载游戏直接报 NoClassDefFoundError 崩溃。现在合并规则改为按完整坐标去重，主 jar 和 natives 共存；启动器会在启动时自动检查并修复之前整理过的版本（已把 26.3-Fabric_0.20.1 缺失的 58 个库补回，游戏库文件本地本来就有，修 json 即可，无需重新下载）。</p>
+        </li>
+        <li>
+          <h4>v3.4.46 · 崩了也会留「黑匣子」了<span>2026-11-12</span></h4>
+          <p>启动器现在每次运行都会写一份会话记录（在 .minecraft/launcher/sessions/ 里），期间在干什么——装了什么、启动了哪个版本、开了服务器没有——全部记下来，每 5 秒存一次快照。正常关闭时盖上「正常退出」的章；如果是崩溃、被强制结束或断电，下次打开启动器会直接弹出分析卡片：上次运行时间、中断时还在跑的任务（装到百分之几）、最后记录的动作，并把残留日志交给错误分析器给出结论和建议。游戏崩溃也一样：异常退出时会把崩溃日志收进会话记录，重开启动器就能看到「上次游戏崩溃」的分析。会话记录自动清理，只保留最近 20 份。</p>
+        </li>
+        <li>
+          <h4>v3.4.45 · 整理版本目录也能看到进度了<span>2026-11-12</span></h4>
+          <p>启动器整理旧版本目录（把 fabric-loader-xxx 改名成 1.16.5-Fabric_x.x.x 那一步）现在会登记成一个下载任务：左下角的小球转起来，球里显示百分比，点开浮层能看到每一项的进度条和「整理完成」的提示。复制游戏本体那几十 MB 也不是黑盒了，进度按字节实打实地走。安装加载器最后一步的自带 jar 复制同样吃这套进度。</p>
+        </li>
+        <li>
+          <h4>v3.4.44 · 加载器版本终于像 PCL2 那样了<span>2026-11-11</span></h4>
+          <p>装完 Fabric / Forge / NeoForge 之后，列表里那条看不懂的 fabric-loader-0.20.1-1.16.5 不会再出现了，现在直接就是 1.16.5-Fabric_0.20.1：版本自己带一份客户端 jar 和 natives，删掉原版也能单独启动，名字下面还会写清「原版 1.16.5」，一眼就知道它是套在哪个本体上。之前已经装过的旧目录会在启动后自动整理——改名、把存档和 mods 一起搬过去、挂在它下面的整合包依赖也自动改成新目录，不会出现存档「消失」或者整合包起不来。PCL2 那种自带 jar 的完整副本保持原样不动。</p>
+        </li>
+        <li>
+          <h4>v3.4.43 · 开服也能看内存了<span>2026-11-10</span></h4>
+          <p>开了服务器以后，左下角那颗小圆球会自动换成服务器图标，球里显示内存占用率（java 进程实际用掉的内存 ÷ 你分配给服务器的内存），外圈进度环同步走。点开浮层还能看到具体用量「内存 900 MB / 2048 MB」这样的明细；下载任务排在上面，服务器行垫在最后。这一版还补了一个细节：直接关掉启动器，正在下载的任务会先自己收尾清理，服务器也会存档退出——不管在下载还是开服，关了就是真的全停了。</p>
+        </li>
+        <li>
+          <h4>v3.4.42 · 动态壁纸，还有一颗会长的下载球<span>2026-11-10</span></h4>
+          <p>设置 → 外观里多了「动态壁纸」，三种都是实时画出来的，不占安装包体积：漂浮方块（2.5D 像素小方块慢慢上浮）、流动光晕（大光斑沿曲线游走、半径呼吸）、星屑闪烁（几十颗星点随呼吸明暗）。选完立刻生效、重启保留，默认关闭，不喜欢可以一直不开。</p>
+          <p>下载那块原来占着底部一个大方框，现在收成内容区左下角的一颗小圆球：只有正在下载时才出现，球里直接显示进度（下多个文件就是它们的平均进度，右上角标出数量）。点一下，面板从球里长出来，每条任务带标题、百分比、叉号和进度条；点空白处、再点球、按 ESC 都能收回去。同时下载的上限也从 1 个放到 5 个，叉号停掉单个任务不影响其它，重复点同一个文件会被挡掉。</p>
+        </li>
+        <li>
+          <h4>v3.4.39 · 导入的版本终于能启动了<span>2026-11-10</span></h4>
+          <p>从 PCL2、HMCL、BCL2 导进来的版本以前点启动就闪退，只报一句「找不到主类 KnotClient」——原因是这些版本只带了一份版本 json，它依赖的库文件还留在原启动器那套目录里。现在启动前会自动检查依赖清单，缺什么当场补齐（多线程下载，失败会明确提示重试），补完照常进游戏。同一个版本再启动不会重复下载。这一版还把版本文件打通了 PCL2 和 HMCL：两边都能认出我们装的版本，我们也能读它们的隔离设置和加载器信息，「版本管理」页顶部的「同步到 PCL2 / HMCL」一键互转。</p>
+        </li>
+        <li>
+          <h4>v3.4.37 · 版本详情页去掉「删除此版本」<span>2026-11-10</span></h4>
+          <p>游戏版本详情页底部不再放「删除此版本」按钮，只保留居中的「开始下载」，免得手滑把整个版本目录（含存档、模组、光影）一起删掉。确实要删已装版本，到「版本管理」页操作，那里仍会二次确认。本版沿用 v3.4.36 的启动修复：自动更新装完能自己正常起来，不再弹「Failed to load Python DLL」；也包含 v3.4.35 的资源详情页改版（资源卡 + 版本筛选 + 按加载器与游戏版本分组折叠的文件列表）。</p>
+        </li>
+        <li>
+          <h4>v3.4.36 · 修复自动更新后启动失败<span>2026-11-09</span></h4>
+          <p>修复一个更新后必须手动重开的毛病：自动更新装完重启时，新进程会继承旧进程留下的 PyInstaller 环境变量，误以为自己已经解压过，于是跑去已经删掉的临时目录加载运行库，弹出「Failed to load Python DLL」。现在重启前会把这几个变量清干净，更新完成后能自己正常起来。改界面语言后的自动重启同样修好了。本版同时包含 v3.4.35 的资源详情页改版：资源卡 + 版本筛选胶囊，文件按加载器与游戏版本分组折叠，每行带 R/B/A 徽标、原始文件名和下载次数、更新时间，点一下选中、双击直接下载。</p>
+        </li>
+        <li>
+          <h4>v3.4.35 · 资源详情页改版：按加载器与游戏版本分组<span>2026-11-09</span></h4>
+          <p>下载页的资源详情页整体重做。点开一个模组、整合包、数据包、资源包或光影包，现在先看到一张资源卡：圆角图标、名称、简介和元信息行，右侧可一键跳到 Modrinth 或 MC 百科、复制名称。下面是游戏版本筛选胶囊，只列主版本，26.3-rc-1 这类预发布自动归到 26.3 下。文件列表按「加载器 + 游戏版本 + 正式/预览」分组折叠，每行带 R/B/A 徽标、原始文件名和副标题（加载器、jar 名、下载次数、更新时间、版本类型），点一下选中、双击直接下载，不用再在一长串纯文本里猜哪个是正式版。</p>
+        </li>
+        <li>
+          <h4>v3.4.34 · 下载页与游戏版本页全新改版<span>2026-11-09</span></h4>
+          <p>下载页的五个资源页（模组 / 整合包 / 数据包 / 资源包 / 光影包）整体重做：搜索区换成表单卡片，结果换成富列表——每项带圆角图标、标题、分类标签、简介和下载量、更新时间等元信息；切到任意资源页会自动加载当前热门列表，不用先搜一次。游戏版本页同样重做：顶部最新版本大卡一键下载，已装版本按正式版 / 预览版 / 远古版 / 愚人节版折叠展示；模组加载器不再是独立标签，点进版本详情页按行安装，详情页里也能直接开始下载或删除该版本。下拉弹层的直角白框问题也已修复。</p>
+        </li>
+        <li>
+          <h4>v3.4.31 · 修掉下拉弹层的直角白框<span>2026-11-09</span></h4>
+          <p>上一版下拉弹层虽然换成了圆角卡片，但弹出的窗口自己还铺着一层不透明底色，把卡片的四个圆角盖住，看起来仍是一个直角白框。这次把弹层窗口背景彻底透明，圆角卡片改为直接绘制在列表上，滚动时圆角也不会被擦掉；同时把选项行距调回正常密度（之前比原生松了一倍多）。全部 9 个下拉统一生效。</p>
+        </li>
+        <li>
+          <h4>v3.4.30 · 下拉选项框改圆角卡片<span>2026-11-09</span></h4>
+          <p>所有下拉选择框（更新频道、语言、服务端版本等）的展开列表从系统原生样式换成了和界面同族的圆角卡片：白底、描边、投影，选项是带留白的圆角胶囊，选中项高亮。修掉了之前弹层边缘出现双线/凸起的问题，弹层也不再露出灰色滚动条，长列表用滚轮或方向键翻动。</p>
+        </li>
+        <li>
+          <h4>v3.4.29 · 弹窗去掉系统边框<span>2026-11-06</span></h4>
+          <p>两个弹窗换了新外观，不再带 Windows 那种标题栏和直角边框。「加入房间」现在是一个圆角卡片：房间号和密码在同一个窗口里填完，两栏都填了「加入」才亮起，按回车直接连、按 Esc 取消，卡片按住空白处能拖动——以前要分两次弹窗、点两遍确定。「下载更新」的进度窗也改成同款，标题下面直接显示「v当前 → v最新」，进度条、已下载体积和百分比一眼看清，随时可以点「取消」中断下载（点了之后按钮会变成「正在取消…」，等下载线程真正停下窗口才关，不会留个卡住的窗口在桌面上）。</p>
+        </li>
+        <li>
+          <h4>v3.4.28 · 弹窗去掉系统边框<span>2026-11-06</span></h4>
+          <p>两个弹窗换了新外观，不再带 Windows 那种标题栏和直角边框。「加入房间」现在是一个圆角卡片：房间号和密码在同一个窗口里填完，两栏都填了「加入」才亮起，按回车直接连、按 Esc 取消，卡片按住空白处能拖动——以前要分两次弹窗、点两遍确定。「下载更新」的进度窗也改成同款，标题下面直接显示「v当前 → v最新」，进度条、已下载体积和百分比一眼看清，随时可以点「取消」中断下载（点了之后按钮会变成「正在取消…」，等下载线程真正停下窗口才关，不会留个卡住的窗口在桌面上）。</p>
+        </li>
+        <li>
+          <h4>v3.4.27 · 新版本不再弹英文欢迎页<span>2026-11-06</span></h4>
+          <p>以前每个新下载的版本第一次启动，都会先弹一个英文的「Welcome to Minecraft!」无障碍设置页——这是原版的首次启动引导，因为每个新实例的配置文件是空的。现在启动器会在启动前替你写好：直接跳过引导页进游戏，游戏语言也自动跟随启动器语言（默认简体中文），和 PCL2 的体验一致。你已调过的画质、按键、语言设置完全不受影响；设置页新增了开关，想再看一次欢迎页可以关掉它。</p>
+        </li>
+        <li>
+          <h4>v3.4.26 · 版本页支持 Mod 导入与更新<span>2026-11-06</span></h4>
+          <p>「游戏版本」页每个版本右侧的菜单新增两项。「导入 Mod」可以一次多选 jar 文件直接放进该版本的 mods/ 文件夹，重名自动加后缀不会覆盖；「检查 Mod 更新」会读取每个 Mod 的元数据，按游戏版本和加载器到 Modrinth 上比对——用的是文件哈希而不是版本号，改过文件名也不影响判断。能更新的默认勾选好，一键更新，下载成功才删旧文件，中途失败旧 Mod 也不会丢。搜不到的项目（CurseForge 独占等）会明确标出，不会乱替换。</p>
+        </li>
+        <li>
+          <h4>v3.4.25 · 报错自动分析<span>2026-11-06</span></h4>
+          <p>遇到报错不再只丢一串 Java 异常。内置 16 类常见问题规则：Java 版本不匹配、内存不够、端口被占、Mod 冲突、存档损坏、显卡驱动、网络、下载失败、EULA、权限、磁盘满、账户验证、服务器崩溃等，报错时自动匹配，告诉你「大概率是什么原因」和「具体该怎么处理」。失败提示点一下就能看分析，服务器日志出了新报错会提示，游戏闪退还会自动去 crash-reports 找崩溃报告并给出原因。日志页也加了「分析日志」按钮，可以手动把整段日志送去分析，还有「复制分析」一键复制报告去求助。</p>
+        </li>
+        <li>
+          <h4>v3.4.24 · 黑框不再闪，页面不再卡<span>2026-11-06</span></h4>
+          <p>修掉两个在别人机器上特别明显的问题。一是闪黑框：启动游戏、安装组件、检测 Java 时，Windows 会突然弹出一个黑色命令行窗口闪一下，有时还接连闪好几个——现在这些后台调用全部改成无窗口方式运行，全程一个黑框都不会出现。二是卡顿：「开服务器」页以前每次刷新状态都会重新跑一遍 java -version，机器慢的时候界面会僵住好几秒；现在检测结果会缓存，Java 版本没变就不再重复探测，状态刷新从几百毫秒降到 1–2 毫秒，切页面、点按钮都是立刻响应。</p>
+        </li>
+        <li>
+          <h4>v3.4.23 · 提示不再赖着不走<span>2026-11-06</span></h4>
+          <p>修掉一个烦人的小毛病：点「启动服务器」后，顶部那张「完成 / 服务器启动中」的提示卡会一直挂在屏幕上不消失。现在所有提示都会自己收起（成功约 3.6 秒、失败约 5.6 秒），开服时改说「正在启动服务器」，并提醒你等状态变成「运行中」；文案长了会自动换行，不再被卡片边缘切掉。</p>
+        </li>
+        <li>
+        <li>
+          <h4>v3.4.22 · 改名 Aero Launcher，换新图标<span>2026-11-06</span></h4>
+          <p>启动器正式更名为 <b>Aero Launcher</b>，图标换成新的绿色六边形 AL 标志，窗口、任务栏、程序文件图标和网站 logo 全部同步。界面左侧图标栏顶部新增了品牌标志，点一下即可回到主页。已有配置、登录账户和游戏目录全部保留，老版本可以在启动器里直接更新，不需要重新安装或重新登录。</p>
+        </li></li>
+        <li>
+        <li>
+          <h4>v3.4.21 · Java 下载源升级<span>2026-11-06</span></h4>
+          <p>自动下载 Java 运行时的来源换成 Mojang 官方源：和官方启动器同款清单，按 Java 版本自动匹配对应运行时（8 / 17 / 21 等），逐文件下载并做 sha1 校验，国内直连官方失败时自动切换到 BMCLAPI 国内镜像继续，两边都不可用才回退到原来的 Adoptium 渠道兜底。下载进度、断点续传和取消逻辑不变，装过的 Java 不会重复下载。</p>
+        </li></li>
+        <li>
+        <li>
+          <h4>v3.4.20 · 三种语言，界面自动排版<span>2026-11-05</span></h4>
+          <p>设置页新增「界面语言」：简体中文、繁體中文、English 三选一，选完立刻生效并记住，下次开启动器还是这个语言。词条覆盖全部七个页面，英文界面下的版本列表、下载进度、服务器状态和报错信息都跟着切换；繁体采用台湾用词，不是简单转码。同时修掉了「开服务器」页在窗口偏矮时控件被挤扁、按钮文字上下被切掉的问题：布局改成标题固定、卡片可滚动、控制台和指令栏固定在底部，窗口再矮也只是滚动，不会再压扁按钮；启动器默认窗口也调大了一点，第一次打开就能看到完整内容。</p>
+        </li></li>
+        <li>
+          <h4>v3.4.17 · 不用公网 IP 也能联机了<span>2026-11-04</span></h4>
+          <p>「开服务器」页新增 P2P 打洞直连：点「开启 P2P 直连」自动开房并生成邀请信息（房间号 + 密码），朋友在自己的启动器里点「加入房间」粘贴进去，就能通过虚拟内网直连到你的服务器，不需要公网 IP、不需要路由器设置、也不用买中转服务器。双方优先点对点直连，打洞失败才自动走共享节点中转，界面上会明确显示当前是直连还是中转。整套用的是 EasyTier，采用免安装的 no-tun 模式，不需要管理员权限，组件首次使用自动下载（约 31 MB）。原有 UPnP 和 playit.gg 两种方式保留，可以按网络情况任选。</p>
+        </li>
+        <li>
+          <h4>v3.4.16 · 能在自己电脑上开服务器了<span>2026-11-03</span></h4>
+          <p>新增「开服务器」页：一键下载原版服务端到 exe 同目录的 server 文件夹，自己分配内存，点一下启动或停止，控制台里能看日志、直接敲指令。一次只能开一个，关掉启动器服务器会跟着关。想让别人连进来：路由器开了 UPnP 就一键映射端口；没有公网 IP 的话，用内置的 playit.gg 免费穿透，领一个外网地址发朋友就行。</p>
+        </li>
+        <li>
+          <h4>v3.4.15 · 第三代图标 + 更新修复<span>2026-11-03</span></h4>
+          <p>图标换成新的立体描边六边形 MCL 标志，窗口、任务栏、exe 文件图标同步更换。同时修复了更新下载完成后安装失败的问题：替换程序时自动重试，启动时检测未完成的更新并提示，报错信息也更易读。</p>
+        </li>
+        <li>
+          <h4>v3.4.14 · 全新图标<span>2026-11-01</span></h4>
+          <p>换用新的六边形 MCL 标志：窗口图标、任务栏、exe 文件图标全部同步，网站顶部的 logo 也换成同一张。功能上没有任何改动，纯粹是换脸。</p>
+        </li>
+        <li>
+          <h4>v3.4.13<span>2026-10-31</span></h4>
+          <p>赞助入口换成微信官方赞赏码，显示尺寸加大到 264px（页面 240px）以便扫码；赞赏码图片已去除昵称等个人信息，只保留码本身。感谢每一位支持的人。</p>
+        </li>
+        <li>
+          <h4>v3.4.12<span>2026-10-31</span></h4>
+          <p>新增「赞助支持」入口：左侧栏心形按钮（最下面那个），点开是微信收款码，扫码即可支持，金额随意。启动器本身仍然完全免费，无广告、无内购、没有功能锁，赞助不换取任何游戏内容或特权。</p>
+        </li>
+        <li>
+          <h4>v3.5.0<span>2026-10-30</span></h4>
+          <p>更新下载不再弹独立小窗：进度条改成启动器内置提示卡（显示百分比与已下载/总大小），Esc 可取消并自动清理临时文件，取消后不会留下半个安装包。</p>
+        </li>
+        <li>
+          <h4>v3.4.11<span>2026-10-30</span></h4>
+          <p>修复：关闭启动器时经常弹出「MCLauncher.exe 已停止工作」。原因是后台状态轮询线程在退出时还没停下，程序销毁线程对象的瞬间 Qt 直接崩溃；现在关窗会先停线程再退出，不再报错。顺带修好「运行日志」页一直空白的问题。</p>
+        </li>
+        <li>
+          <h4>v3.4.10<span>2026-10-30</span></h4>
+          <p>新增「游戏版本」页（左侧导航第三个图标）：当前版本大卡 + 全部/原版/Forge/Fabric/其他 筛选 + 版本号搜索；每行显示加载器、Java、模组数、占用与上次启动时间，可一键选用、打开游戏目录、重命名、删除（删前二次确认，被其它版本依赖时会阻止改动）。</p>
+        </li>
+        <li>
+          <h4>v3.4.9<span>2026-10-30</span></h4>
+          <p>换掉默认图标：安装包不再是 PyInstaller 那只软盘蛇，改用自己的绿色 MCL 图标（多尺寸 16–256px，任务栏、桌面、文件都清晰）。</p>
+        </li>
+        <li>
+          <h4>v3.4.8<span>2026-10-29</span></h4>
+          <p>更新提示换成自绘弹窗：标题「发现更新！」+ 版本变化 + 更新内容一屏看全，「更新！冲！」一键下载；弹窗可拖动，Esc 取消、回车直接更新。</p>
+        </li>
+        <li>
+          <h4>v3.4.7<span>2026-10-29</span></h4>
+          <p>修复：离线登录的用户名在游戏里不生效（一直显示 Steve）。现在游戏内名字与所选离线账户一致。</p>
+        </li>
+        <li>
+          <h4>v3.4.6<span>2026-10-26</span></h4>
+          <p>修复：设置页输入框/下拉框变成"空心"（只剩边框、没有底色）；现在输入框有可见的浅色填充，聚焦时变白更清晰。</p>
+        </li>
+        <li>
+          <h4>v3.4.5<span>2026-10-25</span></h4>
+          <p>修复：设置页控件错位 / 文字被输入框遮挡；设置页改为可滚动布局，小窗口下也不再挤压重叠。</p>
+        </li>
+        <li>
+          <h4>v3.4.4<span>2026-10-25</span></h4>
+          <p>新增：自定义背景图片——设置 → 外观 → 背景图片，选择任意图片铺满启动器背景（自动缩放、缓存），可一键清除恢复纯色。</p>
+        </li>
+        <li>
+          <h4>v3.4.3<span>2026-10-24</span></h4>
+          <p>macOS 适配完成：.app 数据目录修正（升级不丢数据）、Mac 包自动更新、Apple Silicon 自动下载对应 Java；发布链路支持 Mac 包（官网自动显示 Mac 下载按钮）。</p>
+        </li>
+        <li>
+          <h4>v3.4.2<span>2026-10-24</span></h4>
+          <p>新增：更新频道设置，内测用户可切到「内测版」抢先体验测试更新（内测发布走独立的 beta.json，不影响稳定版用户）。</p>
+        </li>
+        <li>
+          <h4>v3.4.1<span>2026-10-24</span></h4>
+          <p>新增：下载/安装过程中可按 ESC 一键取消（含 Java 运行时下载与 Forge 安装器）；界面细节优化。</p>
+        </li>
+        <li>
+          <h4>v3.4.0<span>2026-10-23</span></h4>
+          <p>新增自动下载对应版本 Java（8/17/21，清华镜像加速）、自动更新（静默检查 / 一键替换）；背景改为奶白；运行日志换成浅色可读；设置里可自定义主题色、背景色、窗口透明度；所有弹层与菜单圆角化。</p>
+        </li>
+        <li>
+          <h4>v3.3.1<span>2026-10-23</span></h4>
+          <p>窗口圆角无边框，新增最小化按钮；顶部拖拽区更顺手。</p>
+        </li>
+        <li>
+          <h4>v3.3.0<span>2026-10-23</span></h4>
+          <p>加入微软正版登录（OAuth 设备码 + Xbox Live + Minecraft 服务）；支持删除已下载版本，带依赖保护。</p>
+        </li>
+        <li>
+          <h4>v3.2.3<span>2026-10-23</span></h4>
+          <p>修复添加账户后启动器直接退出的崩溃（后台线程被回收）。</p>
+        </li>
+        <li>
+          <h4>v3.0<span>2026-10-21</span></h4>
+          <p>桌面版重写：版本隔离、模组加载器、资源中心（模组 / 整合包 / 光影 / 材质包）、全局下载提示。</p>
+        </li>
+      </ul>
+                              </details>
+    </div>
+  </section>
+
+  <section id="sponsor" style="padding-top:0">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div class="kicker">Support</div>
+        <h2>赞助支持</h2>
+        <p>这东西不要钱，也没内购。要是帮你省了点折腾的时间，可以请我喝杯咖啡，钱基本都花在服务器和域名上。不换任何特权，该有的功能大家都一样。</p>
+      </div>
+      <div class="reveal sponsor-box">
+        <div class="sponsor-qr">
+          <img src="assets/wechat-reward.png" alt="微信赞赏码" width="240" height="240">
+          <span class="sponsor-qr-tip">微信扫一扫 · 长按识别</span>
+        </div>
+        <div class="sponsor-copy">
+          <h3>微信赞赏码</h3>
+          <p>微信扫一下，或者手机上长按图片识别。金额自己选，也可以自己填。</p>
+          <ul>
+            <li>完全自愿，不给特权，也不会因为赞助就把你的 bug 排前面</li>
+            <li>主要花在服务器、域名和后面的开发上</li>
+            <li>赞赏码是微信官方生成的，钱直接进零钱，不经过第三方</li>
+          </ul>
+          <div class="sponsor-note">入口位置：桌面版在左边栏的心形按钮里，手机版在「关于 → 支持开发」。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="opensource">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div class="kicker">Open Source</div>
+        <h2>代码在 GitHub 上</h2>
+        <p>两个版本的源码都放出来了，GPL-3.0。想自己编译、魔改、开个分支出去都行。有 bug 或者想要什么功能，直接提 issue，比在评论区说管用。</p>
+      </div>
+      <div class="repo-grid">
+        <a class="repo reveal" href="https://github.com/winwjh/Aero-Launcher" target="_blank" rel="noopener">
+          <div class="repo-head">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.51 2.87 8.34 6.84 9.7.5.09.68-.22.68-.49l-.01-1.71c-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.63.07-.62.07-.62 1 .07 1.53 1.05 1.53 1.05.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.3 9.3 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.35 4.8-4.58 5.05.36.32.68.94.68 1.9l-.01 2.81c0 .27.18.59.69.49A10.05 10.05 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg>
+            <h3>Windows 桌面版</h3>
+          </div>
+          <p>PySide6 写界面，Flask 跑本地后端，最后压成单个 exe。版本管理、装加载器、找 Java、下模组、开服、自动更新，都在这儿。</p>
+          <div class="repo-path">github.com/winwjh/Aero-Launcher</div>
+          <div class="repo-tags"><span>Python</span><span>GPL-3.0</span><span>v4.0.13</span></div>
+          <div class="repo-go">去仓库看 →</div>
+        </a>
+        <a class="repo reveal" href="https://github.com/winwjh/Aero-launcher-mobile-" target="_blank" rel="noopener">
+          <div class="repo-head">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.51 2.87 8.34 6.84 9.7.5.09.68-.22.68-.49l-.01-1.71c-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.63.07-.62.07-.62 1 .07 1.53 1.05 1.53 1.05.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.3 9.3 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.35 4.8-4.58 5.05.36.32.68.94.68 1.9l-.01 2.81c0 .27.18.59.69.49A10.05 10.05 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg>
+            <h3>安卓手机版</h3>
+          </div>
+          <p>启动内核是在 PojavLauncher 和 Zalith 基础上改的，Chaquopy 把 Python 后端塞进 APK。界面跟桌面版是一套设计。</p>
+          <div class="repo-path">github.com/winwjh/Aero-launcher-mobile-</div>
+          <div class="repo-tags"><span>Java + Python</span><span>GPL-3.0</span><span>v0.1.4</span></div>
+          <div class="repo-go">去仓库看 →</div>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <section id="faq" style="padding-top:0">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div class="kicker">FAQ</div>
+        <h2>常见问题</h2>
+      </div>
+      <details class="reveal">
+        <summary>提示“无法创建 Java 虚拟机”怎么办？</summary>
+        <p>先去设置页看 Java 路径对不对。最常见两种情况：装成了 32 位的 Java；或者内存给太大，机器一共 8G 却分了 4G 出来。换成 64 位的 17 或 21，内存给到 2048 MB 左右就行。</p>
+      </details>
+      <details class="reveal">
+        <summary>我的账号安全吗？</summary>
+        <p>凭证只写在本机的 .minecraft/launcher 里，不往任何服务器发。正版登录走微软官方 OAuth，密码我这边看不到，也没存。</p>
+      </details>
+      <details class="reveal">
+        <summary>怎么换版本、怎么装模组？</summary>
+        <p>右下角启动按钮旁边那个 ⌄ 就是版本列表，点一下换。装模组去资源页搜，点安装会落到当前版本的 mods 文件夹里，光影、材质包同理。</p>
+      </details>
+      <details class="reveal">
+        <summary>支持正版服务器吗？</summary>
+        <p>支持。微软账号登进去再启动，进 online-mode=true 的服不会掉。</p>
+      </details>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <img src="assets/logo.png" alt="">
+    <span>Aero Launcher · 个人作品，与 Mojang / Microsoft 无关</span>
+    <span>安卓版基于 PojavLauncher / Zalith Launcher 修改 · GPLv3</span>
+    <a href="https://github.com/winwjh/Aero-Launcher" target="_blank" rel="noopener">GitHub · 桌面版</a>
+    <a href="https://github.com/winwjh/Aero-launcher-mobile-" target="_blank" rel="noopener">GitHub · 安卓版</a>
+    <a href="#sponsor">赞助支持</a>
+    <span style="margin-left:auto">© 2026</span>
+  </div>
+</footer>
+
+<script>
+  // 自动读取同目录的 update.json：版本号、下载地址、更新说明都跟着发布走
+  (function () {
+    fetch('update.json', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d || !d.version) return;
+        var v = String(d.version);
+        ['hero-ver', 'dl-ver'].forEach(function (id) {
+          var el = document.getElementById(id);
+          if (el) el.textContent = v;
+        });
+        if (d.url) {
+          document.getElementById('dl-btn').href = d.url;
+          document.getElementById('dl-win').href = d.url;
+        }
+        if (d.mac_url) {
+          var m = document.getElementById('dl-mac');
+          m.href = d.mac_url;
+          m.style.display = '';
+        }
+        if (d.apk_url) {
+          var a = document.getElementById('dl-apk');
+          a.href = d.apk_url;
+          a.style.display = '';
+        }
+        if (d.linux_url) {
+          var l = document.getElementById('dl-linux');
+          l.href = d.linux_url;
+          l.style.display = '';
+        }
+        if (d.published) {
+          document.getElementById('dl-date').textContent = d.published + ' 发布';
+        }
+        if (d.notes) {
+          var n = document.getElementById('dl-notes');
+          n.textContent = '本次更新：' + d.notes;
+          n.style.display = 'block';
+        }
+      })
+      .catch(function () { /* 离线时保留静态兜底链接 */ });
+  })();
+
+  // 滚动淡入
+  (function () {
+    var items = document.querySelectorAll('.reveal');
+    if (!('IntersectionObserver' in window)) {
+      items.forEach(function (el) { el.classList.add('in'); });
+      return;
+    }
+    // threshold 必须为 0：更新日志列表很高，占比阈值永远够不到会导致整块不显示
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
+      });
+    }, { threshold: 0, rootMargin: '0px 0px -8% 0px' });
+    items.forEach(function (el) { io.observe(el); });
+  })();
+
+  // 顶栏分段 tab：白色滑块定位 + 滚动高亮当前板块
+  (function () {
+    var seg = document.getElementById('seg');
+    var thumb = document.getElementById('seg-thumb');
+    if (!seg || !thumb) return;
+    var links = Array.prototype.slice.call(seg.querySelectorAll('a'));
+    var ids = links.map(function (a) { return a.getAttribute('href').slice(1); });
+    var sections = ids.map(function (id) { return document.getElementById(id); });
+    var current = 0;
+
+    function place(i) {
+      var a = links[i];
+      if (!a) return;
+      thumb.style.width = a.offsetWidth + 'px';
+      thumb.style.left = a.offsetLeft + 'px';
+    }
+    function activate(i) {
+      if (i < 0 || i >= links.length) return;
+      if (i === current && links[i].classList.contains('on')) { place(i); return; }
+      links.forEach(function (a, k) { a.classList.toggle('on', k === i); });
+      current = i;
+      place(i);
+    }
+    links.forEach(function (a, i) {
+      a.addEventListener('click', function () { activate(i); });
+    });
+
+    function onScroll() {
+      var line = window.innerHeight * 0.35;
+      var idx = 0, bestTop = -1e9;
+      for (var k = 0; k < sections.length; k++) {
+        var s = sections[k];
+        if (!s) continue;
+        var t = s.getBoundingClientRect().top;
+        if (t <= line && t > bestTop) { bestTop = t; idx = k; }
+      }
+      activate(idx);
+    }
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', function () { place(current); });
+    window.addEventListener('load', function () { place(current); onScroll(); });
+    place(0);
+  })();
+
+  // 液态玻璃光标：纯折射透镜（无模糊），跟随指针带轻微黏滞
+  (function () {
+    var fine = window.matchMedia && window.matchMedia('(hover:hover) and (pointer:fine)').matches;
+    if (!fine) return;
+    var cur = document.getElementById('glass-cursor');
+    var mapEl = document.getElementById('lg-cursor-map');
+    if (!cur || !mapEl) return;
+    var SIZE = 44;
+    var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion:reduce)').matches;
+
+    // 折射位移图：中心轻微放大，越靠边弯折越强；满幅不透明，避免圆边出现断线
+    (function buildMap() {
+      var size = 220, c = document.createElement('canvas');
+      c.width = size; c.height = size;
+      var ctx = c.getContext('2d'), im = ctx.createImageData(size, size), d = im.data, h = size / 2;
+      for (var y = 0; y < size; y++) for (var x = 0; x < size; x++) {
+        var i = (y * size + x) * 4;
+        var dx = (x + 0.5 - h) / h, dy = (y + 0.5 - h) / h;
+        var t = Math.min(Math.sqrt(dx * dx + dy * dy), 1);
+        var g = 0.055 + 0.36 * t * t;
+        var rx = -dx * g, ry = -dy * g;
+        d[i]     = Math.round(127.5 + 127.5 * Math.max(-1, Math.min(1, rx)));
+        d[i + 1] = Math.round(127.5 + 127.5 * Math.max(-1, Math.min(1, ry)));
+        d[i + 2] = 128;
+        d[i + 3] = 255;
+      }
+      ctx.putImageData(im, 0, 0);
+      var href = c.toDataURL('image/png');
+      mapEl.setAttribute('href', href);
+      mapEl.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', href);
+    })();
+
+    document.documentElement.classList.add('glass-cursor-on');
+
+    var x = window.innerWidth / 2, y = window.innerHeight / 2, tx = x, ty = y;
+    var scale = 1, target = 1, pressed = false, shown = false, raf = 0;
+    var HOT = 'a,button,summary,[role="button"],.card,.repo,.shot,details,.log-details summary';
+
+    function hotState(el) {
+      var hot = !!(el && el.closest && el.closest(HOT));
+      target = hot ? 1.38 : 1;
+    }
+    function frame() {
+      raf = 0;
+      var ease = reduce ? 1 : 0.26;
+      x += (tx - x) * ease;
+      y += (ty - y) * ease;
+      var ts = pressed ? 0.9 : target;
+      scale += (ts - scale) * 0.2;
+      cur.style.transform = 'translate3d(' + (x - SIZE / 2).toFixed(2) + 'px,' + (y - SIZE / 2).toFixed(2) + 'px,0) scale(' + scale.toFixed(3) + ')';
+      if (shown && (Math.abs(tx - x) > 0.05 || Math.abs(ty - y) > 0.05 || Math.abs(ts - scale) > 0.002)) {
+        raf = requestAnimationFrame(frame);
+      }
+    }
+    function kick() { if (!raf) raf = requestAnimationFrame(frame); }
+    function show() { if (shown) return; shown = true; x = tx; y = ty; cur.classList.add('on'); }
+
+    document.addEventListener('mousemove', function (e) {
+      tx = e.clientX; ty = e.clientY;
+      if (!shown) { show(); }
+      hotState(e.target);
+      kick();
+    }, { passive: true });
+    document.addEventListener('mouseover', function (e) { hotState(e.target); kick(); }, { passive: true });
+    document.addEventListener('mousedown', function () { pressed = true; kick(); });
+    document.addEventListener('mouseup', function () { pressed = false; kick(); });
+    document.addEventListener('mouseleave', function () {
+      shown = false; cur.classList.remove('on');
+    });
+    window.addEventListener('blur', function () {
+      shown = false; pressed = false; cur.classList.remove('on');
+    });
+    window.addEventListener('resize', function () { tx = Math.min(tx, window.innerWidth); ty = Math.min(ty, window.innerHeight); });
+  })();
+</script>
+</body>
+</html>
