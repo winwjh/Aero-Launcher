@@ -16,6 +16,8 @@ import uuid
 import time
 import queue
 import shutil
+import gzip
+import struct
 import hashlib
 import platform
 import zipfile
@@ -5654,6 +5656,269 @@ def api_mod_update():
             _mod_busy.release()
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"ok": True})
+
+
+# ---------- 存档管理（版本页「存档管理」卡片页） ----------
+SAVE_TRASH_DIR = os.path.join(LAUNCHER_DIR, "save_trash")
+SAVE_BACKUP_DIR = os.path.join(LAUNCHER_DIR, "save_backups")
+_SAVE_ICON_MAX = 512 * 1024
+
+
+def _saves_dir(vid):
+    return os.path.join(game_dir_for(vid), "saves")
+
+
+def _nbt_level_data(path):
+    """读 level.dat（gzip + NBT）里的 Data 复合标签，只读不改；失败返回 {}"""
+    try:
+        with gzip.open(path, "rb") as f:
+            raw = f.read()
+        pos = 0
+
+        def u1():
+            nonlocal pos
+            v = raw[pos]
+            pos += 1
+            return v
+
+        def i1():
+            nonlocal pos
+            v = raw[pos]
+            pos += 1
+            return v - 256 if v >= 128 else v
+
+        def i4():
+            nonlocal pos
+            v = int.from_bytes(raw[pos:pos + 4], "big", signed=True)
+            pos += 4
+            return v
+
+        def i8():
+            nonlocal pos
+            v = int.from_bytes(raw[pos:pos + 8], "big", signed=True)
+            pos += 8
+            return v
+
+        def s2():
+            nonlocal pos
+            n = int.from_bytes(raw[pos:pos + 2], "big")
+            pos += 2
+            v = raw[pos:pos + n].decode("utf-8", "replace")
+            pos += n
+            return v
+
+        def payload(t):
+            nonlocal pos
+            if t == 1:
+                return i1()
+            if t == 2:
+                v = int.from_bytes(raw[pos:pos + 2], "big", signed=True)
+                pos += 2
+                return v
+            if t == 3:
+                return i4()
+            if t == 4:
+                return i8()
+            if t == 5:
+                v = struct.unpack(">f", raw[pos:pos + 4])[0]
+                pos += 4
+                return v
+            if t == 6:
+                v = struct.unpack(">d", raw[pos:pos + 8])[0]
+                pos += 8
+                return v
+            if t == 7:
+                n = i4()
+                v = raw[pos:pos + n]
+                pos += n
+                return v
+            if t == 8:
+                return s2()
+            if t == 9:
+                et = u1()
+                n = i4()
+                return [payload(et) for _ in range(n)]
+            if t == 10:
+                out = {}
+                while True:
+                    tt = u1()
+                    if tt == 0:
+                        break
+                    nm = s2()
+                    out[nm] = payload(tt)
+                return out
+            if t == 11:
+                n = i4()
+                return [i4() for _ in range(n)]
+            if t == 12:
+                n = i4()
+                return [i8() for _ in range(n)]
+            raise ValueError("bad NBT tag %d" % t)
+
+        if u1() != 10:
+            return {}
+        s2()  # root name
+        root = payload(10)
+        data = root.get("Data")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_meta(sdir, folder):
+    p = os.path.join(sdir, folder)
+    data = _nbt_level_data(os.path.join(p, "level.dat"))
+    name = data.get("LevelName")
+    name = name.strip() if isinstance(name, str) and name.strip() else folder
+    lp = data.get("LastPlayed")
+    last = 0
+    if isinstance(lp, int) and lp > 0:
+        last = lp // 1000 if lp > 10 ** 11 else lp
+    if not last:
+        try:
+            last = int(os.path.getmtime(os.path.join(p, "level.dat")))
+        except OSError:
+            last = 0
+    ver = ""
+    v = data.get("Version")
+    if isinstance(v, dict):
+        ver = str(v.get("Name") or "")
+    elif isinstance(v, str):
+        ver = v
+    gt = data.get("GameType")
+    gt = int(gt) if isinstance(gt, int) else -1
+    diff = data.get("Difficulty")
+    diff = int(diff) if isinstance(diff, int) else -1
+    hard = bool(data.get("hardcore"))
+    icon = ""
+    ip = os.path.join(p, "icon.png")
+    try:
+        if os.path.isfile(ip) and os.path.getsize(ip) <= _SAVE_ICON_MAX:
+            with open(ip, "rb") as f:
+                icon = base64.b64encode(f.read()).decode("ascii")
+    except OSError:
+        pass
+    return {
+        "folder": folder, "name": name, "last_played": last,
+        "game_type": gt, "difficulty": diff, "version": ver,
+        "hardcore": hard, "size_mb": round(_dir_size(p) / 1048576.0, 2),
+        "icon": icon,
+    }
+
+
+def _safe_save_path(vid, name):
+    """校验版本名与存档目录名，返回 (saves_root, save_dir)；不合法返回 (None, None)"""
+    vid = (vid or "").strip()
+    name = str(name or "").strip()
+    if not vid or vid != os.path.basename(vid) or vid in (".", ".."):
+        return None, None
+    if not name or name != os.path.basename(name) or name in (".", ".."):
+        return None, None
+    sdir = _saves_dir(vid)
+    p = os.path.join(sdir, name)
+    if not os.path.isdir(p) or not os.path.isfile(os.path.join(p, "level.dat")):
+        return None, None
+    return sdir, p
+
+
+@app.route("/api/saves/list", methods=["POST"])
+def api_saves_list():
+    d = request.get_json(force=True) or {}
+    vid = (d.get("version") or "").strip()
+    if not vid or vid != os.path.basename(vid) or vid in (".", ".."):
+        return jsonify({"ok": False, "error": tr("版本名不合法")})
+    sdir = _saves_dir(vid)
+    saves, total = [], 0
+    if os.path.isdir(sdir):
+        for nm in sorted(os.listdir(sdir)):
+            if nm.startswith("."):
+                continue
+            if not os.path.isfile(os.path.join(sdir, nm, "level.dat")):
+                continue
+            try:
+                it = _save_meta(sdir, nm)
+            except Exception:
+                continue
+            saves.append(it)
+            total += it.get("size_mb") or 0
+    saves.sort(key=lambda x: (x.get("last_played") or 0, x.get("name") or ""), reverse=True)
+    return jsonify({"ok": True, "version": vid, "dir": sdir, "saves": saves,
+                    "total_mb": round(total, 2)})
+
+
+@app.route("/api/saves/delete", methods=["POST"])
+def api_saves_delete():
+    """删除存档：先整个移到 launcher/save_trash/<时间戳>/，后悔还能手动找回"""
+    d = request.get_json(force=True) or {}
+    vid = (d.get("version") or "").strip()
+    name = str(d.get("name") or "").strip()
+    _sdir, p = _safe_save_path(vid, name)
+    if not p:
+        return jsonify({"ok": False, "error": tr("存档不存在")})
+    dest_root = os.path.join(SAVE_TRASH_DIR, time.strftime("%Y%m%d-%H%M%S"))
+    dest = os.path.join(dest_root, name)
+    try:
+        os.makedirs(dest_root, exist_ok=True)
+        if os.path.exists(dest):
+            dest = os.path.join(dest_root, f"{name}-{int(time.time() * 1000) % 100000}")
+        shutil.move(p, dest)
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"{tr('删除存档失败：')}{e}"})
+    log(f"{tr('已删除存档：')}{name}{tr('（备份在 launcher/save_trash）')}")
+    _SIZE_CACHE.clear()
+    return jsonify({"ok": True, "trash": dest})
+
+
+@app.route("/api/saves/backup", methods=["POST"])
+def api_saves_backup():
+    """备份存档：复制到 launcher/save_backups/<名字>_<时间戳>/"""
+    d = request.get_json(force=True) or {}
+    vid = (d.get("version") or "").strip()
+    name = str(d.get("name") or "").strip()
+    _sdir, p = _safe_save_path(vid, name)
+    if not p:
+        return jsonify({"ok": False, "error": tr("存档不存在")})
+    dest = os.path.join(SAVE_BACKUP_DIR, f"{name}_{time.strftime('%Y%m%d-%H%M%S')}")
+    try:
+        os.makedirs(SAVE_BACKUP_DIR, exist_ok=True)
+        shutil.copytree(p, dest)
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"{tr('备份存档失败：')}{e}"})
+    log(f"{tr('已备份存档：')}{name} → {dest}")
+    return jsonify({"ok": True, "path": dest})
+
+
+@app.route("/api/saves/open", methods=["POST"])
+def api_saves_open():
+    """打开存档目录：给了 name 打开单个存档，否则打开这个版本的 saves 目录"""
+    d = request.get_json(force=True) or {}
+    vid = (d.get("version") or "").strip()
+    name = str(d.get("name") or "").strip()
+    if not vid or vid != os.path.basename(vid) or vid in (".", ".."):
+        return jsonify({"ok": False, "error": tr("版本名不合法")})
+    sdir = _saves_dir(vid)
+    target = sdir
+    if name:
+        if name != os.path.basename(name) or name in (".", ".."):
+            return jsonify({"ok": False, "error": tr("存档不存在")})
+        target = os.path.join(sdir, name)
+        if not os.path.isdir(target):
+            return jsonify({"ok": False, "error": tr("存档不存在")})
+    else:
+        try:
+            os.makedirs(sdir, exist_ok=True)
+        except OSError as e:
+            return jsonify({"ok": False, "error": f"{tr('打开目录失败：')}{e}"})
+    try:
+        if SYSTEM_NAME == "windows":
+            os.startfile(target)  # noqa
+        elif SYSTEM_NAME == "osx":
+            subprocess.Popen(["open", target])
+        else:
+            subprocess.Popen(["xdg-open", target])
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"{tr('打开目录失败：')}{e}"})
+    return jsonify({"ok": True, "path": target})
 
 
 # ---------- Mod 管理（模组设置页） ----------

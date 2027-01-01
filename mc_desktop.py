@@ -25,7 +25,7 @@ import skin_render
 from skin_catalog import SKINS
 from mc_i18n import tr, load_saved_lang, get_lang
 
-APP_VERSION = "4.0.12"
+APP_VERSION = "4.0.13"
 # 默认更新源（Cloudflare Pages 托管的 update.json，可在设置里改）
 DEFAULT_UPDATE_URL = "https://mclauncher-update.pages.dev/update.json"
 # 赞助入口：主用微信赞赏码（本地图片，离线可用），网页作为备用打开方式
@@ -5579,7 +5579,7 @@ class VersionsPage(QWidget):
 
         info = QVBoxLayout()
         info.setSpacing(3)
-        name = QLabel(it["id"])
+        name = _ElideLabel(it["id"])
         name.setObjectName("RowName")
         info.addWidget(name)
         bits = []
@@ -5592,10 +5592,28 @@ class VersionsPage(QWidget):
         bits.append(tr("版本隔离") if it.get("isolated") else tr("共享目录"))
         bits.append(tr("上次 ") + fmt_ago(it.get("last_played"))
                     if it.get("last_played") else tr("未启动过"))
-        meta = QLabel("　·　".join(bits))
+        meta_full = "　·　".join(bits)
+        meta = _ElideLabel(meta_full)
         meta.setObjectName("RowSub")
+        meta.setToolTip(meta_full)
         info.addWidget(meta)
         h.addLayout(info, 1)
+
+        btn_save = QPushButton(tr("存档管理"))
+        btn_save.setObjectName("ChipOff")
+        btn_save.setCursor(Qt.PointingHandCursor)
+        btn_save.setFixedHeight(27)
+        btn_save.setToolTip(tr("管理这个版本的存档"))
+        btn_save.clicked.connect(lambda _=False, v=it["id"]: self.win.open_saves(v))
+        h.addWidget(btn_save)
+
+        btn_mods = QPushButton(tr("模组管理"))
+        btn_mods.setObjectName("ChipOff")
+        btn_mods.setCursor(Qt.PointingHandCursor)
+        btn_mods.setFixedHeight(27)
+        btn_mods.setToolTip(tr("管理这个版本的 Mod"))
+        btn_mods.clicked.connect(lambda _=False, v=it["id"]: self.goto_mods(v))
+        h.addWidget(btn_mods)
 
         ld = it.get("loader") or "原版"
         lab = tr(ld) + (f" {it['loader_version']}" if it.get("loader_version") else "")
@@ -6976,6 +6994,418 @@ class ModsPage(QWidget):
             return
         self.stat.setText(tr("已开始更新，进度看左下角的小球"))
         QTimer.singleShot(4000, lambda: self.load())
+
+
+class _SaveThumb(QWidget):
+    """存档卡片上半截：世界图标铺满，只裁上面两个圆角；没图标画渐变和首字母"""
+
+    def __init__(self, icon_b64="", seed="", parent=None):
+        super().__init__(parent)
+        self._pm = None
+        if icon_b64:
+            try:
+                pm = QPixmap()
+                if pm.loadFromData(base64.b64decode(icon_b64)):
+                    self._pm = pm
+            except Exception:
+                self._pm = None
+        self._seed = (seed or "?").strip()[:1].upper() or "?"
+        self.setFixedHeight(130)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        w, h = self.width(), self.height()
+        r = 19
+        path = QPainterPath()
+        path.moveTo(0, h)
+        path.lineTo(0, r)
+        path.quadTo(0, 0, r, 0)
+        path.lineTo(w - r, 0)
+        path.quadTo(w, 0, w, r)
+        path.lineTo(w, h)
+        path.closeSubpath()
+        p.setClipPath(path)
+        if self._pm is not None and not self._pm.isNull():
+            pm = self._pm.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            p.drawPixmap((w - pm.width()) // 2, (h - pm.height()) // 2, pm)
+        else:
+            g = QLinearGradient(0, 0, w, h)
+            g.setColorAt(0.0, QColor("#c3e6cf"))
+            g.setColorAt(1.0, QColor("#6fbf8a"))
+            p.fillRect(0, 0, w, h, g)
+            p.setPen(QColor(255, 255, 255, 238))
+            f = p.font()
+            f.setPixelSize(42)
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(QRect(0, 0, w, h), Qt.AlignCenter, self._seed)
+        ov = QLinearGradient(0, h * 0.58, 0, h)
+        ov.setColorAt(0.0, QColor(0, 0, 0, 0))
+        ov.setColorAt(1.0, QColor(0, 0, 0, 24))
+        p.fillRect(0, 0, w, h, ov)
+        p.end()
+
+
+def _save_mode_text(gt, hard):
+    if gt == 0:
+        t = tr("生存")
+    elif gt == 1:
+        t = tr("创造")
+    elif gt == 2:
+        t = tr("冒险")
+    elif gt == 3:
+        t = tr("旁观")
+    else:
+        t = ""
+    if hard:
+        t = tr("极限") if not t else f"{t} · {tr('极限')}"
+    return t
+
+
+def _fmt_save_size(mb):
+    try:
+        mb = float(mb or 0)
+    except Exception:
+        mb = 0.0
+    if mb >= 1024:
+        return f"{mb / 1024:.1f} GB"
+    if mb < 10:
+        return f"{mb:.1f} MB"
+    return f"{mb:.0f} MB"
+
+
+class _SaveCard(QFrame):
+    """存档卡片：上面世界缩略图，下面名字 + 齿轮（文件夹/备份）+ 垃圾桶"""
+
+    def __init__(self, page, it):
+        super().__init__()
+        self.page = page
+        self.it = it
+        self.setObjectName("SaveCard")
+        self.setFixedSize(SavesPage.CARD_W, SavesPage.CARD_H)
+        self.setStyleSheet(
+            "#SaveCard { background: rgba(255,255,255,0.94);"
+            " border: 1px solid rgba(30,60,45,0.10); border-radius: 20px; }")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        name = it.get("name") or it.get("folder") or ""
+        lay.addWidget(_SaveThumb(it.get("icon") or "", name))
+
+        bar = QWidget()
+        bar.setStyleSheet("background: transparent;")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(16, 7, 12, 9)
+        bl.setSpacing(2)
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(2)
+        nm = _ElideLabel(name)
+        nm.setStyleSheet("color: #22282d; font-size: 14px; font-weight: bold; background: transparent;")
+        col.addWidget(nm)
+        meta = _ElideLabel(self._meta_text(it))
+        meta.setStyleSheet("color: #7b858d; font-size: 11px; background: transparent;")
+        col.addWidget(meta)
+        bl.addLayout(col, 1)
+
+        gear = QPushButton()
+        gear.setFixedSize(28, 28)
+        gear.setCursor(Qt.PointingHandCursor)
+        gear.setToolTip(tr("打开文件夹 / 备份存档"))
+        set_themed_icon(gear, "gear", 15, "seg_text", 1.7)
+        gear.setIconSize(QSize(15, 15))
+        gear.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 8px; }"
+            "QPushButton:hover { background: rgba(31,160,74,0.14); }")
+        gear.clicked.connect(lambda: self.page.show_save_menu(self.it, gear))
+        bl.addWidget(gear)
+
+        trash = QPushButton()
+        trash.setFixedSize(28, 28)
+        trash.setCursor(Qt.PointingHandCursor)
+        trash.setToolTip(tr("删除存档（移到回收目录）"))
+        set_themed_icon(trash, "trash", 15, "seg_text", 1.7)
+        trash.setIconSize(QSize(15, 15))
+        trash.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 8px; }"
+            "QPushButton:hover { background: rgba(200,80,63,0.14); }")
+        trash.clicked.connect(lambda: self.page.delete_save(self.it))
+        bl.addWidget(trash)
+        lay.addWidget(bar)
+        self.setToolTip(f"{name}\n{self._meta_text(it, full=True)}")
+
+    def _meta_text(self, it, full=False):
+        bits = []
+        mt = _save_mode_text(it.get("game_type", -1), it.get("hardcore"))
+        if mt:
+            bits.append(mt)
+        if full and it.get("version"):
+            bits.append(it["version"])
+        bits.append(_fmt_save_size(it.get("size_mb")))
+        if full and it.get("last_played"):
+            bits.append(tr("上次 ") + fmt_ago(it.get("last_played")))
+        return "　·　".join(bits)
+
+
+class SavesPage(QWidget):
+    """存档管理：一个世界一张大卡片，齿轮里是打开文件夹/备份，垃圾桶移到回收目录"""
+
+    CARD_W, CARD_H, GAP = 252, 200, 18
+    BTN_STYLE = (
+        "QPushButton { background: rgba(255,255,255,0.86); color: #465056;"
+        " border: 1px solid rgba(30,60,45,0.14); border-radius: 10px;"
+        " padding: 8px 15px; font-size: 12.5px; }"
+        "QPushButton:hover { background: #ffffff; }")
+    ROUND_STYLE = (
+        "QPushButton { background: rgba(255,255,255,0.86);"
+        " border: 1px solid rgba(30,60,45,0.14); border-radius: 15px; }"
+        "QPushButton:hover { background: #ffffff; }")
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.vid = ""
+        self._want = ""
+        self.versions = []
+        self.saves = []
+        self.total_mb = 0.0
+        self._cols = 0
+        self._cards = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(32, 24, 32, 8)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        self.btn_back = QPushButton()
+        self.btn_back.setFixedSize(30, 30)
+        self.btn_back.setCursor(Qt.PointingHandCursor)
+        self.btn_back.setToolTip(tr("返回版本列表"))
+        self.btn_back.setStyleSheet(self.ROUND_STYLE)
+        set_themed_icon(self.btn_back, "back", 15, "btn_text", 2.0)
+        self.btn_back.setIconSize(QSize(15, 15))
+        self.btn_back.clicked.connect(lambda: self.win.goto(5))
+        head.addWidget(self.btn_back, 0, Qt.AlignVCenter)
+
+        tb = QVBoxLayout()
+        tb.setSpacing(3)
+        title = QLabel(tr("存档管理"))
+        title.setObjectName("Title")
+        self.sub = QLabel(tr("每个世界一张卡片，齿轮可打开文件夹或备份"))
+        self.sub.setObjectName("Hint")
+        tb.addWidget(title)
+        tb.addWidget(self.sub)
+        head.addLayout(tb, 1)
+
+        self.combo = RoundCombo()
+        self.combo.setFixedWidth(250)
+        self.combo.currentIndexChanged.connect(self._on_pick)
+        head.addWidget(self.combo)
+        self.btn_refresh = QPushButton(tr("刷新"))
+        self.btn_refresh.setCursor(Qt.PointingHandCursor)
+        self.btn_refresh.setStyleSheet(self.BTN_STYLE)
+        set_themed_icon(self.btn_refresh, "refresh", 15, "btn_text", 1.8)
+        self.btn_refresh.clicked.connect(lambda: self.load())
+        head.addWidget(self.btn_refresh)
+        lay.addLayout(head)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.stat = QLabel("")
+        self.stat.setObjectName("Hint")
+        bar.addWidget(self.stat)
+        bar.addStretch(1)
+        self.btn_open = QPushButton(tr("打开存档目录"))
+        self.btn_open.setCursor(Qt.PointingHandCursor)
+        self.btn_open.setStyleSheet(self.BTN_STYLE)
+        self.btn_open.clicked.connect(lambda: self.open_folder(""))
+        bar.addWidget(self.btn_open)
+        lay.addLayout(bar)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }")
+        self.host = QWidget()
+        self.grid = QGridLayout(self.host)
+        self.grid.setContentsMargins(0, 0, 4, 2)
+        self.grid.setHorizontalSpacing(self.GAP)
+        self.grid.setVerticalSpacing(self.GAP)
+        self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.scroll.setWidget(self.host)
+        lay.addWidget(self.scroll, 1)
+        lay.addSpacing(2)
+
+    # ---------- 数据 ----------
+    def focus_version(self, vid):
+        """外部指定要管理的版本：下次 refresh 优先定位到它"""
+        self._want = vid or ""
+        if vid:
+            self.vid = ""
+
+    def refresh(self):
+        t = ApiThread("GET", "/api/versions_detail", None, 60)
+        t.done.connect(self._on_versions)
+        t.start()
+
+    def _on_versions(self, d):
+        if not isinstance(d, dict) or not d.get("ok"):
+            self.stat.setText(tr("读取版本列表失败"))
+            return
+        self.versions = d.get("versions") or []
+        if not self.versions:
+            self.vid = ""
+            self._want = ""
+            self.saves = []
+            self.total_mb = 0.0
+            self.combo.blockSignals(True)
+            self.combo.clear()
+            self.combo.blockSignals(False)
+            self._fill_grid()
+            self.stat.setText(tr("还没有安装任何版本"))
+            return
+        want = self._want or self.combo.currentData()
+        self._want = ""
+        if not any(v["id"] == want for v in self.versions):
+            want = self.combo.currentData()
+            if not any(v["id"] == want for v in self.versions):
+                want = d.get("selected") or ""
+        if not want and self.versions:
+            want = max(self.versions, key=lambda v: (v.get("last_played") or 0))["id"]
+        self.combo.blockSignals(True)
+        self.combo.clear()
+        for v in self.versions:
+            self.combo.addItem(f"{v['id']}　·　{tr(v.get('loader') or '原版')}", v["id"])
+        idx = self.combo.findData(want)
+        if idx >= 0:
+            self.combo.setCurrentIndex(idx)
+            want = self.combo.currentData()
+        self.combo.blockSignals(False)
+        self.vid = want
+        self.load()
+
+    def _on_pick(self, _i):
+        vid = self.combo.currentData()
+        if vid and vid != self.vid:
+            self.vid = vid
+            self.load()
+
+    def load(self):
+        if not self.vid:
+            self.stat.setText("")
+            return
+        self.stat.setText(tr("正在读取存档列表…"))
+        t = ApiThread("POST", "/api/saves/list", {"version": self.vid}, 60)
+        t.done.connect(self._on_saves)
+        t.start()
+
+    def _on_saves(self, d):
+        if not isinstance(d, dict) or not d.get("ok"):
+            self.stat.setText(tr("读取失败：") + str((d or {}).get("error", tr("未知错误"))))
+            return
+        if d.get("version") != self.vid:
+            return
+        self.saves = d.get("saves") or []
+        self.total_mb = d.get("total_mb") or 0.0
+        self._fill_grid()
+        self.stat.setText(
+            f"{self.vid}　·　{len(self.saves)} {tr('个存档')}　·　{_fmt_save_size(self.total_mb)}")
+
+    # ---------- 卡片网格 ----------
+    def _calc_cols(self):
+        avail = max(self.CARD_W, self.width() - 64 - 10)
+        return max(1, min(6, (avail + self.GAP) // (self.CARD_W + self.GAP)))
+
+    def _clear_grid(self):
+        while self.grid.count():
+            it = self.grid.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._cards = []
+
+    def _fill_grid(self):
+        self._cols = self._calc_cols()
+        self._clear_grid()
+        cols = self._cols
+        if not self.saves:
+            tip = QLabel(tr("这个版本还没有存档\n进入游戏创建一个世界，回来这里就能看到卡片")
+                         if self.vid else tr("先选一个版本"))
+            tip.setObjectName("Hint")
+            tip.setAlignment(Qt.AlignCenter)
+            tip.setMinimumHeight(220)
+            self.grid.addWidget(tip, 0, 0, 1, cols)
+            return
+        for i, it in enumerate(self.saves):
+            card = _SaveCard(self, it)
+            self.grid.addWidget(card, i // cols, i % cols)
+            self._cards.append(card)
+        # 卡片可能是切到暗色后才建的，这里立刻按当前主题套一遍颜色
+        refresh_widget_styles(self.host, is_dark(), glass_active())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if not hasattr(self, "grid"):
+            return
+        cols = self._calc_cols()
+        if cols != self._cols:
+            self._fill_grid()
+
+    # ---------- 操作 ----------
+    def open_folder(self, name=""):
+        try:
+            r = Api.post("/api/saves/open", {"version": self.vid, "name": name or ""}, timeout=15).json()
+        except Exception as e:
+            warn_card(self, tr("打开失败"), f"{tr('后端无响应：')}{e}")
+            return
+        if not r.get("ok"):
+            warn_card(self, tr("打开失败"), r.get("error") or tr("未知错误"))
+
+    def show_save_menu(self, it, btn):
+        m = round_menu(self)
+        m.addAction(tr("打开所在文件夹"), lambda: self.open_folder(it.get("folder") or ""))
+        m.addAction(tr("备份这个存档"), lambda: self.backup(it))
+        m.addAction(tr("打开存档目录"), lambda: self.open_folder(""))
+        m.exec(btn.mapToGlobal(QPoint(0, btn.height() + 4)))
+
+    def backup(self, it):
+        nm = it.get("name") or it.get("folder") or ""
+        try:
+            r = Api.post("/api/saves/backup",
+                         {"version": self.vid, "name": it.get("folder")}, timeout=180).json()
+        except Exception as e:
+            warn_card(self, tr("备份失败"), f"{tr('后端无响应：')}{e}")
+            return
+        if not r.get("ok"):
+            warn_card(self, tr("备份失败"), r.get("error") or tr("未知错误"))
+            return
+        info_card(self, tr("备份完成"), f"{tr('「')}{nm}{tr('」已复制到：')}\n{r.get('path')}")
+
+    def delete_save(self, it):
+        nm = it.get("name") or it.get("folder") or ""
+        if QMessageBox.question(
+                self, tr("删除存档"),
+                f"{tr('确定删除存档「')}{nm}{tr('」？\n\n整个存档文件夹会移到 launcher/save_trash，需要时可以手动挪回去。')}",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            r = Api.post("/api/saves/delete",
+                         {"version": self.vid, "name": it.get("folder")}, timeout=120).json()
+        except Exception as e:
+            warn_card(self, tr("删除失败"), f"{tr('后端无响应：')}{e}")
+            return
+        if not r.get("ok"):
+            warn_card(self, tr("删除失败"), r.get("error") or tr("未知错误"))
+            return
+        self.win.toast.show_result(True, f"{tr('已删除存档：')}{nm}{tr('（在 launcher/save_trash）')}")
+        self.load()
 
 
 class LogPage(QWidget):
@@ -9429,11 +9859,13 @@ class MainWindow(QWidget):
         self.server_page = ServerPage(self)
         self.news_page = NewsPage(self)
         self.mods_page = ModsPage(self)
+        self.saves_page = SavesPage(self)
         for w in (self.home, self.download, self.accounts_page,
                   self.settings_page, self.log_page, self.versions_page,
                   self.server_page, self.news_page, self.mods_page,
                   self.skin_page):
             self.stack.addWidget(w)
+        self.stack.addWidget(self.saves_page)   # 索引 10：版本页的「存档管理」子页
         cl.addWidget(self.stack, 1)
 
         bottom = QHBoxLayout()
@@ -9836,8 +10268,8 @@ class MainWindow(QWidget):
         self.stack.setCurrentIndex(idx)
         if animate:
             fade_in(self.stack.currentWidget())
-        # 模组管理已经不再是侧栏项，它算「游戏版本」的子页面，高亮挂在游戏版本上
-        hl = 5 if idx == 8 else idx
+        # 模组管理、存档管理都算「游戏版本」的子页面，高亮挂在游戏版本上
+        hl = 5 if idx in (8, 10) else idx
         for b, pg in zip(self.nav, self.nav_pages):
             b.setChecked(pg == hl)
         self.btn_account.setChecked(idx == 2)
@@ -9860,6 +10292,8 @@ class MainWindow(QWidget):
             self.news_page.refresh()
         if idx == 8 and hasattr(self, "mods_page"):
             self.mods_page.refresh()
+        if idx == 10 and hasattr(self, "saves_page"):
+            self.saves_page.refresh()
         if idx == 9 and hasattr(self, "skin_page"):
             self.skin_page.refresh()
 
@@ -9938,6 +10372,12 @@ class MainWindow(QWidget):
         if hasattr(self, "mods_page"):
             self.mods_page.focus_version(vid)
         self.goto(8)
+
+    def open_saves(self, vid=""):
+        """打开存档管理页；给了 vid 就定位到那个版本（版本列表行内按钮用）"""
+        if hasattr(self, "saves_page"):
+            self.saves_page.focus_version(vid)
+        self.goto(10)
 
     def set_version(self, name):
         """切换启动版本（主页下拉菜单 / 游戏版本页共用），并记住选择"""
