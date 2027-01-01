@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://winwjh.github.io/Aero-Launcher/sitemap.xml
