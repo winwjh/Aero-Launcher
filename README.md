@@ -43,6 +43,7 @@ make_icon.py       由 assets/icon-glyph.png 生成 icon.png / icon.ico / brand.
 image_to_icon.py   由 assets/icon-source.jpg 生成图标素材
 build_win.ps1      Windows 打包脚本（PyInstaller）
 build_mac.command  macOS 打包脚本
+build_linux.sh     Linux 打包脚本（PyInstaller，单文件）
 AeroLauncher.spec  PyInstaller 配置
 static/            网页版界面（桌面版不依赖，保留备用）
 assets/            图标与素材
@@ -66,7 +67,16 @@ bash build_mac.command
 # 产物：上一级目录的 AeroLauncher-发布版-mac/，含 .app 与 zip
 ```
 
-`icon.png` / `icon.ico` 是生成物、不入库，两个脚本都会先从 `assets/icon-glyph.png` 母版重建，不用手动准备。
+Linux：
+
+```bash
+bash build_linux.sh
+# 产物：dist/AeroLauncher-linux-<版本>，无扩展名，chmod +x 后直接运行（需要图形桌面）
+```
+
+Linux 首次构建前先装系统库：`sudo apt install -y python3-venv python3-pip libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 libglib2.0-0 libdbus-1-3 libfontconfig1`，再建 `.venv` 并安装上面的依赖。
+
+`icon.png` / `icon.ico` 是生成物、不入库，三个脚本都会先从 `assets/icon-glyph.png` 母版重建，不用手动准备。
 
 直接源码运行：
 
